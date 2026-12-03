@@ -237,7 +237,14 @@ $filePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSP
 if ($provider.Name -ne 'FileSystem') {
     throw "INF path must point to a file on the file system: $resolvedPath"
 }
-$fileBytes = [System.IO.File]::ReadAllBytes($filePath)
+# A .NET exception does not stop a script under the default error preference, so I/O errors are
+# rethrown with throw. Otherwise a failed read would go on to write the file from nothing.
+try {
+    $fileBytes = [System.IO.File]::ReadAllBytes($filePath)
+}
+catch {
+    throw "Could not read INF file ${filePath}: $(if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }) Nothing was written."
+}
 
 # A byte order mark overrides -Encoding. It is kept as found and never added.
 $encodingName = $Encoding
@@ -369,7 +376,13 @@ $outputBytes = New-Object byte[] ($bom.Length + $bodyBytes.Length)
 
 $targetDescription = "$resolvedPath ($changes mappings)"
 if ($PSCmdlet.ShouldProcess($targetDescription, 'Update INF values')) {
-    [System.IO.File]::WriteAllBytes($filePath, $outputBytes)
+    # Rethrow, so success output and the -PassThru result come only after the write succeeds.
+    try {
+        [System.IO.File]::WriteAllBytes($filePath, $outputBytes)
+    }
+    catch {
+        throw "Could not write INF file ${filePath}: $(if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message })"
+    }
     Write-Host "Updated INF file: $resolvedPath"
     Write-Host "Mappings applied: $changes"
 
