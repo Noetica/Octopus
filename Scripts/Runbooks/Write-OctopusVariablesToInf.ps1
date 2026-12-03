@@ -25,6 +25,11 @@
       UTF8     UTF-8.
       Unicode  UTF-16 little-endian.
       ASCII    7-bit ASCII.
+
+.PARAMETER PassThru
+    After writing, returns an object with the file's Path, the Encoding the script chose, and the
+    PreambleLength (BOM bytes). A caller that reads the file back must decode it with these: running
+    encoding detection again on the new bytes can choose differently (DEF-323).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -40,7 +45,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('Default', 'UTF8', 'Unicode', 'ASCII')]
-    [string]$Encoding = 'Default'
+    [string]$Encoding = 'Default',
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PassThru
 )
 
 function Get-OctopusVariableValue {
@@ -364,4 +372,12 @@ if ($PSCmdlet.ShouldProcess($targetDescription, 'Update INF values')) {
     [System.IO.File]::WriteAllBytes($filePath, $outputBytes)
     Write-Host "Updated INF file: $resolvedPath"
     Write-Host "Mappings applied: $changes"
+
+    if ($PassThru) {
+        [PSCustomObject]@{
+            Path           = $filePath
+            Encoding       = $fileEncoding
+            PreambleLength = $bom.Length
+        }
+    }
 }

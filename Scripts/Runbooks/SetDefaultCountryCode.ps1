@@ -9,14 +9,21 @@ if ([string]::IsNullOrWhiteSpace($defaultCountryCode)) {
 }
 
 # Validate defaultCountryCode format: +{digits}. [0-9], not \d: \d also accepts non-ASCII digits.
-if ($defaultCountryCode -notmatch '^\+[0-9]+$') {
+# \z, not $: $ also matches before a final line feed, which would add a blank line to the INF.
+if ($defaultCountryCode -notmatch '^\+[0-9]+\z') {
     Write-Error "DefaultCountryCode in Octopus variables must match the pattern '+{digits}' (e.g., +44, +1). Current value is: '$defaultCountryCode'"
     exit 1
 }
 
-# Verify file exists
+# Verify file exists. Noetica.Inf may be a wildcard, as Get-Content allowed before DEF-323, but it
+# must match exactly one file. The same resolved file is read and written.
 if (-not (Test-Path $iniFilePath)) {
     Write-Error "File $iniFilePath not found"
+    exit 1
+}
+$resolvedInf = @(Resolve-Path -Path $iniFilePath -ErrorAction Stop)
+if ($resolvedInf.Count -ne 1) {
+    Write-Error "Noetica.Inf '$iniFilePath' matches $($resolvedInf.Count) files. It must match exactly one."
     exit 1
 }
 
@@ -25,7 +32,7 @@ if (-not (Test-Path $iniFilePath)) {
 # under Windows PowerShell 5.1 and PowerShell 7 (DEF-323). Get-Content -Encoding Default reads UTF-8
 # under PowerShell 7 and corrupted Windows-1252 text. The value written is ASCII (+digits).
 $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-$filePath = (Resolve-Path -LiteralPath $iniFilePath -ErrorAction Stop).ProviderPath
+$filePath = $resolvedInf[0].ProviderPath
 $fileBytes = [System.IO.File]::ReadAllBytes($filePath)
 # BOM-less files keep the byte carrier. For Unicode files, scan decoded lines
 # and restore the original preamble. Check four-byte BOMs before UTF-16.
