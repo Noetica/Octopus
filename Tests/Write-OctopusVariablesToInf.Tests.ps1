@@ -173,7 +173,13 @@ Assert-Throws 'Value outside the code page is refused and the file is unchanged'
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF, 'Key=old', $CRLF)
 Assert-Throws 'Windows-1252 file read as UTF-8 is refused and the file is unchanged' $in (Invoke-Writer $in @('System|Key|K') @{ K = 'new' } @{ Encoding = 'UTF8' }) '*not valid*'
 
-# 12. -WhatIf writes nothing.
+# 12. A UTF-16 LE file with a BOM is edited as UTF-16 and keeps its BOM and CRLF endings.
+$utf16 = New-Object System.Text.UnicodeEncoding($false, $false)
+$in = ConvertTo-Bytes @([byte[]](0xFF, 0xFE), $utf16.GetBytes("[System]`r`nTenantName=Caf" + [char]0xE9 + "`r`nKey=old`r`n"))
+$expected = ConvertTo-Bytes @([byte[]](0xFF, 0xFE), $utf16.GetBytes("[System]`r`nTenantName=Caf" + [char]0xE9 + "`r`nKey=new`r`n"))
+Assert-Bytes 'UTF-16 LE file with BOM is preserved' $expected (Invoke-Writer $in @('System|Key|K') @{ K = 'new' })
+
+# 13. -WhatIf writes nothing.
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF)
 Assert-Bytes '-WhatIf leaves the file unchanged' $in (Invoke-Writer $in @('System|Key|K') @{ K = 'new' } @{ WhatIf = $true })
 
