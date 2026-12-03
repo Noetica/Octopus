@@ -1,0 +1,255 @@
+<#
+.SYNOPSIS
+    Tests for Write-InfFileSafely, the staged INF replace in Write-OctopusVariablesToInf.ps1 and
+    SetDefaultCountryCode.ps1 (DEF-323).
+
+.DESCRIPTION
+    Both scripts carry an identical copy of the function, so they stay self-contained. This file
+    checks the copies match, then loads the function from the writer and tests it. Rare Windows
+    replace failures cannot be triggered on demand, so the function takes -ReplaceAction and the
+    tests pass a fake that fails in each documented way. One test uses the real File.Replace.
+
+        powershell -NoProfile -File .\Tests\Write-InfFileSafely.Tests.ps1
+        pwsh       -NoProfile -File .\Tests\Write-InfFileSafely.Tests.ps1
+
+    Windows only: the permission and hard-link cases use icacls and New-Item -ItemType HardLink.
+    Exits 0 when every case passes, 1 otherwise. Pure ASCII.
+#>
+
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$writerPath = Join-Path $root 'Scripts\Runbooks\Write-OctopusVariablesToInf.ps1'
+$countryPath = Join-Path $root 'Scripts\Runbooks\SetDefaultCountryCode.ps1'
+. (Join-Path $PSScriptRoot 'InfTestHelpers.ps1')
+
+function Get-FunctionText {
+    param([string]$ScriptPath, [string]$Name)
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$errors)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
+    if ($null -eq $fn) { return $null }
+    return ($fn.Extent.Text -replace "`r`n", "`n")
+}
+
+function Pass([string]$Name) { $script:passes++; Write-Host "PASS  $Name" -ForegroundColor Green }
+function Fail([string]$Name, [string]$Detail) { $script:failures++; Write-Host "FAIL  $Name" -ForegroundColor Red; if ($Detail) { Write-Host "      $Detail" } }
+
+function New-TestDir {
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-dir-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    return $dir
+}
+
+function Remove-TestDir([string]$Dir) {
+    Get-ChildItem -LiteralPath $Dir -Force -Recurse | ForEach-Object { if (-not $_.PSIsContainer) { $_.IsReadOnly = $false } }
+    Remove-Item -LiteralPath $Dir -Recurse -Force
+}
+
+function Get-Others {
+    # Names in the directory other than synthesys.inf (staging or backup files left behind).
+    param([string]$Dir)
+    return @(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $_.Name -ne 'synthesys.inf' } | ForEach-Object Name)
+}
+
+function Get-AccessSddl([string]$File) {
+    # The file's access rules (DACL) as SDDL, through .NET so no module is needed.
+    $access = [System.Security.AccessControl.AccessControlSections]::Access
+    if ($PSVersionTable.PSEdition -eq 'Core') { $security = [System.IO.FileSystemAclExtensions]::GetAccessControl((New-Object System.IO.FileInfo($File)), $access) }
+    else { $security = [System.IO.File]::GetAccessControl($File, $access) }
+    return $security.GetSecurityDescriptorSddlForm($access)
+}
+
+function Test-SameBytes([byte[]]$A, [byte[]]$B) {
+    return ([Convert]::ToBase64String($A) -ceq [Convert]::ToBase64String($B))
+}
+
+$old = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=secret', $CRLF)
+$new = ConvertTo-Bytes @('[System]', $CRLF, 'Key=new', $CRLF, 'Password=secret', $CRLF)
+
+Write-Host "Write-InfFileSafely tests under PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+
+# 0. Through the scripts: a hard-linked INF makes both runbooks fail and leaves both names unchanged.
+foreach ($case in @('writer', 'country code')) {
+    $dir = New-TestDir
+    $path = Join-Path $dir 'synthesys.inf'
+    $in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=old', $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+    [System.IO.File]::WriteAllBytes($path, $in)
+    $otherName = Join-Path $dir 'other-name.inf'
+    New-Item -ItemType HardLink -Path $otherName -Value $path | Out-Null
+    $err = $null
+    $global:LASTEXITCODE = 0
+    try {
+        $ErrorActionPreference = 'Continue'
+        if ($case -eq 'writer') {
+            $OctopusParameters = @{ T = 'new' }
+            & $writerPath -InfPath $path -Mappings @('System|TenantName|T') -Confirm:$false 6>$null 2>$null | Out-Null
+        }
+        else {
+            $OctopusParameters = @{ 'Tenant.DefaultCountryCode' = '+44'; 'Noetica.Inf' = $path }
+            & $countryPath 6>$null 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { $err = "exit code $LASTEXITCODE" }
+        }
+    }
+    catch { $err = $_ }
+    finally { $ErrorActionPreference = 'Stop' }
+    $same = (Test-SameBytes ([System.IO.File]::ReadAllBytes($path)) $in) -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($otherName)) $in)
+    if ($null -ne $err -and $same) { Pass "Hard-linked INF: the $case runbook fails and both names are unchanged" }
+    else { Fail "Hard-linked INF: the $case runbook fails and both names are unchanged" "error: $err; both unchanged: $same" }
+    Remove-TestDir $dir
+}
+
+# 1. Both scripts carry the same function.
+$writerText = Get-FunctionText $writerPath 'Write-InfFileSafely'
+$countryText = Get-FunctionText $countryPath 'Write-InfFileSafely'
+if ($null -eq $writerText -or $null -eq $countryText) {
+    Fail 'Both scripts define Write-InfFileSafely' "writer: $($null -ne $writerText); country code: $($null -ne $countryText)"
+    Write-Host ""
+    Write-Host "$script:passes passed, $script:failures failed (remaining cases need the function)"
+    exit 1
+}
+if ($writerText -ceq $countryText) { Pass 'Both scripts carry an identical Write-InfFileSafely' }
+else { Fail 'Both scripts carry an identical Write-InfFileSafely' 'The two copies differ.' }
+
+. ([scriptblock]::Create($writerText))
+
+function Invoke-Safely {
+    # Runs Write-InfFileSafely on a fresh synthesys.inf holding $old. Returns the outcome.
+    param([scriptblock]$ReplaceAction, [scriptblock]$Arrange)
+    $dir = New-TestDir
+    $path = Join-Path $dir 'synthesys.inf'
+    [System.IO.File]::WriteAllBytes($path, $old)
+    if ($Arrange) { & $Arrange $dir $path }
+    $script:attempts = 0
+    $err = $null
+    $warnings = $null
+    try {
+        if ($ReplaceAction) { Write-InfFileSafely -Path $path -Bytes $new -ReplaceAction $ReplaceAction -WarningVariable warnings -WarningAction SilentlyContinue }
+        else { Write-InfFileSafely -Path $path -Bytes $new -WarningVariable warnings -WarningAction SilentlyContinue }
+    }
+    catch { $err = $_ }
+    return [PSCustomObject]@{ Dir = $dir; Path = $path; Error = $err; Attempts = $script:attempts; Warnings = $warnings }
+}
+
+$realReplace = { param($s, $d, $b) $script:attempts++; [System.IO.File]::Replace($s, $d, $b) }
+
+# 2. Success: the INF holds the new bytes, and no staging or backup file is left.
+$r = Invoke-Safely $realReplace
+$bytes = [System.IO.File]::ReadAllBytes($r.Path); $others = Get-Others $r.Dir
+if ($null -eq $r.Error -and (Test-SameBytes $bytes $new) -and $others.Count -eq 0) { Pass 'Successful replace leaves only the new INF' }
+else { Fail 'Successful replace leaves only the new INF' "error: $($r.Error); new bytes: $(Test-SameBytes $bytes $new); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 3. Fault after Windows moved the INF to the backup (error 1177): the INF is restored from the backup.
+$r = Invoke-Safely { param($s, $d, $b) $script:attempts++; [System.IO.File]::Move($d, $b); throw (New-Object System.IO.IOException 'simulated 1177') }
+$exists = [System.IO.File]::Exists($r.Path); $others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*restored from its backup*' -and $exists -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $old) -and $others.Count -eq 0) {
+    Pass 'INF moved to the backup is restored, and nothing is left behind'
+}
+else { Fail 'INF moved to the backup is restored, and nothing is left behind' "error: $($r.Error); INF exists: $exists; left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 4. Fault after the move, and the restore is blocked: both files are kept and both paths reported.
+$r = Invoke-Safely { param($s, $d, $b) $script:attempts++; [System.IO.File]::Move($d, $b); New-Item -ItemType Directory -Path $d | Out-Null; throw (New-Object System.IO.IOException 'simulated 1177') }
+$backup = Get-ChildItem -LiteralPath $r.Dir -Force -Filter '*.bak' | Select-Object -First 1
+$staging = Get-ChildItem -LiteralPath $r.Dir -Force -Filter '*.tmp' | Select-Object -First 1
+$ok = $null -ne $r.Error -and "$($r.Error)" -like '*could not be restored*' -and $null -ne $backup -and $null -ne $staging
+if ($ok) { $ok = (Test-SameBytes ([System.IO.File]::ReadAllBytes($backup.FullName)) $old) -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($staging.FullName)) $new) -and "$($r.Error)" -like "*$($backup.Name)*" -and "$($r.Error)" -like "*$($staging.Name)*" }
+if ($ok) { Pass 'Blocked restore keeps the backup and the new content and reports both paths' }
+else { Fail 'Blocked restore keeps the backup and the new content and reports both paths' "error: $($r.Error); backup: $($backup.Name); staging: $($staging.Name)" }
+Remove-TestDir $r.Dir
+
+# 5. A replace that fails with both files intact (error 1175 or 1176) is retried 5 times, then reported unchanged.
+$r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.IO.IOException 'simulated 1176') }
+$others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -eq 5 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $old) -and $others.Count -eq 0) {
+    Pass 'Failure with both files intact is retried 5 times, then reported unchanged'
+}
+else { Fail 'Failure with both files intact is retried 5 times, then reported unchanged' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 6. A non-IO failure (access denied) is not retried.
+$r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.UnauthorizedAccessException 'simulated access denied') }
+if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -eq 1) { Pass 'Access denied is not retried and is reported unchanged' }
+else { Fail 'Access denied is not retried and is reported unchanged' "error: $($r.Error); attempts: $($r.Attempts)" }
+Remove-TestDir $r.Dir
+
+# 7. Real File.Replace: the INF is held open without delete sharing for two attempts, then released.
+$script:lock = $null
+$r = Invoke-Safely {
+    param($s, $d, $b)
+    $script:attempts++
+    if ($script:attempts -le 2) { if ($null -eq $script:lock) { $script:lock = [System.IO.File]::Open($d, 'Open', 'Read', 'Read') } }
+    elseif ($null -ne $script:lock) { $script:lock.Dispose(); $script:lock = $null }
+    [System.IO.File]::Replace($s, $d, $b)
+}
+if ($null -ne $script:lock) { $script:lock.Dispose(); $script:lock = $null }
+$others = Get-Others $r.Dir
+if ($null -eq $r.Error -and $r.Attempts -eq 3 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $new) -and $others.Count -eq 0) {
+    Pass 'Real replace blocked by a sharing lock is retried and succeeds'
+}
+else { Fail 'Real replace blocked by a sharing lock is retried and succeeds' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 8. Permissions: the staging file has the INF's own access rules before the replace, and the INF keeps them.
+#    The INF has inheritance disabled and grants only the current user; the folder grants Everyone read.
+#    This shows the staging file's rules at replace time; that they are set before content is written
+#    holds by code order only.
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$script:stagingSddl = $null
+$r = Invoke-Safely -Arrange {
+    param($dir, $path)
+    & icacls.exe $dir /grant '*S-1-1-0:(OI)(CI)R' | Out-Null
+    & icacls.exe $path /inheritance:r /grant:r "*${sid}:F" | Out-Null
+    $script:infSddl = Get-AccessSddl $path
+} -ReplaceAction {
+    param($s, $d, $b)
+    $script:attempts++
+    $script:stagingSddl = Get-AccessSddl $s
+    [System.IO.File]::Replace($s, $d, $b)
+}
+$finalSddl = Get-AccessSddl $r.Path
+if ($null -eq $r.Error -and $script:stagingSddl -eq $script:infSddl -and $finalSddl -eq $script:infSddl -and $script:infSddl -notmatch 'WD') {
+    Pass 'Staging file and final INF have the INF''s own access rules'
+}
+else { Fail 'Staging file and final INF have the INF''s own access rules' "error: $($r.Error); INF: $script:infSddl; staging: $script:stagingSddl; final: $finalSddl" }
+Remove-TestDir $r.Dir
+
+# 9. A read-only INF is refused before anything is staged.
+$r = Invoke-Safely $realReplace -Arrange { param($dir, $path) Set-ItemProperty -LiteralPath $path -Name IsReadOnly -Value $true }
+$others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*read-only*' -and $r.Attempts -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $old) -and $others.Count -eq 0) {
+    Pass 'Read-only INF is refused before staging'
+}
+else { Fail 'Read-only INF is refused before staging' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 10. An INF with a second name (hard link) is refused, so no name is left with stale settings.
+$r = Invoke-Safely $realReplace -Arrange { param($dir, $path) New-Item -ItemType HardLink -Path (Join-Path $dir 'other-name.inf') -Value $path | Out-Null }
+$otherName = Join-Path $r.Dir 'other-name.inf'
+if ($null -ne $r.Error -and "$($r.Error)" -like '*hard link*' -and $r.Attempts -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $old) -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($otherName)) $old)) {
+    Pass 'INF with a hard link is refused and both names are unchanged'
+}
+else { Fail 'INF with a hard link is refused and both names are unchanged' "error: $($r.Error); attempts: $($r.Attempts)" }
+Remove-TestDir $r.Dir
+
+# 12. A backup that cannot be deleted after success gives a warning with its path; the update still succeeds.
+$r = Invoke-Safely {
+    param($s, $d, $b)
+    $script:attempts++
+    [System.IO.File]::Replace($s, $d, $b)
+    # Hold the backup open without delete sharing, so its deletion fails.
+    $script:lock = [System.IO.File]::Open($b, 'Open', 'Read', 'Read')
+}
+if ($null -ne $script:lock) { $script:lock.Dispose(); $script:lock = $null }
+$backup = Get-ChildItem -LiteralPath $r.Dir -Force -Filter '*.bak' | Select-Object -First 1
+if ($null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $new) -and $null -ne $backup -and "$($r.Warnings)" -like "*$($backup.Name)*") {
+    Pass 'Undeletable backup gives a warning with its path and the update succeeds'
+}
+else { Fail 'Undeletable backup gives a warning with its path and the update succeeds' "error: $($r.Error); backup: $($backup.Name); warnings: $($r.Warnings)" }
+Remove-TestDir $r.Dir
+
+Write-Host ""
+Write-Host "$script:passes passed, $script:failures failed"
+if ($script:failures -gt 0) { exit 1 }
+exit 0

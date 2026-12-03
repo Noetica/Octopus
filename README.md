@@ -66,10 +66,10 @@ The repository mainly covers:
   Converts registry export (`.reg`) files to JSON/JSONC, with options suited for REST/config workflows.
 
 - `Scripts/Runbooks/Write-OctopusVariablesToInf.ps1`  
-  Writes selected Octopus variables into `synthesys.inf` (or any INF) using explicit mappings in the form `Section|Key|Octopus.VariableName`.
+  Writes selected Octopus variables into `synthesys.inf` (or any INF) using explicit mappings in the form `Section|Key|Octopus.VariableName`. Only the mapped keys change: every other byte, line ending and byte order mark stays as it was, under Windows PowerShell 5.1 and PowerShell 7 (DEF-323).
 
 - `Scripts/Runbooks/Write-LivePersonDetectionPermitted.ps1`  
-  Writes `[Campaign Manager] LivePersonDetectionPermitted` into `synthesys.inf` from the tenant variable `LivePersonDetectionPermitted` (ENG-971). Campaign Manager shows Live Person Detection on a site's lists only when the value is `yes` (any case). A missing or blank variable leaves the existing INF value in effect. To hide the settings on a previously enabled site, set the variable to `no` and run the script. Restart Campaign Manager afterwards; it caches the INF. Run it under Windows PowerShell 5.1: it refuses PowerShell 7, where the shared INF writer corrupts non-ASCII text (ENG-1084).
+  Writes `[Campaign Manager] LivePersonDetectionPermitted` into `synthesys.inf` from the tenant variable `LivePersonDetectionPermitted` (ENG-971). Campaign Manager shows Live Person Detection on a site's lists only when the value is `yes` (any case). A missing or blank variable leaves the existing INF value in effect. To hide the settings on a previously enabled site, set the variable to `no` and run the script. Restart Campaign Manager afterwards; it caches the INF.
 
 ## Writing Octopus Variables to INF
 
@@ -104,6 +104,11 @@ Notes:
 - If `-InfPath` is omitted, the script uses Octopus variable `Noetica.Inf`.
 - Use `-WhatIf` to preview changes without writing.
 - If a key already exists in the section, it is replaced; otherwise it is added.
+- `-Encoding` (default `Default`) names the file's encoding. `Default` is the system ANSI code page (Windows-1252 on UK and US servers) under both PowerShell editions. A byte order mark in the file overrides it. With `Default`, a file with no BOM that is valid UTF-8 and holds non-ASCII text is treated as UTF-8, so it is never left in two encodings.
+- The script writes nothing if a value cannot be written in that encoding, or if the file is not valid in it.
+- `-PassThru` returns the file's `Path`, the `Encoding` the script chose and the `PreambleLength` (BOM bytes). To read the file back after writing, decode it with these. Detecting the encoding again on the new bytes can choose differently.
+- The INF is never written in place. The new content goes to a temporary file in the same folder, with the INF's own access rules, and then replaces the INF. The old INF is kept as a backup until the replace succeeds, and restored if Windows leaves the INF missing. The step therefore needs permission to create files in the INF's folder.
+- The script refuses, and writes nothing, if the INF is read-only or has more than one name (hard link).
 - A companion sample file is available at `Scripts/Runbooks/Write-OctopusVariablesToInf.sample.txt`.
 
 ### Using the sample mappings file

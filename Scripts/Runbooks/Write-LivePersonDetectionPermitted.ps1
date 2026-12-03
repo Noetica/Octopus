@@ -40,9 +40,8 @@
 .NOTES
     See the ENG-971 spec (nub_specs specs/2026/eng-971-live-person-detection-as-lists-one-switch-covering),
     section 5, and its grill record (implementation question Q1).
-    Runs under Windows PowerShell 5.1 only: under PowerShell 7 the shared Write-OctopusVariablesToInf.ps1
-    reads and rewrites synthesys.inf as UTF-8, which corrupts non-ASCII text in its other settings.
-    The script refuses PowerShell 7 before writing anything (Ian Harrison, 25 Nov 2026).
+    Runs under Windows PowerShell 5.1 and PowerShell 7. The shared writer keeps every other byte of
+    synthesys.inf as it was under both editions (DEF-323).
 #>
 
 #Requires -Version 5.1
@@ -54,15 +53,6 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$InfPath
 )
-
-# The shared INF writer reads and rewrites the whole file in PowerShell's default encoding, which is
-# UTF-8 under PowerShell 7: a Windows-1252 synthesys.inf then loses its non-ASCII characters.
-# ENG-1084 tracks fixing the shared writer; until then this runbook refuses PowerShell 7.
-if ($PSVersionTable.PSEdition -eq 'Core') {
-    throw "Write-LivePersonDetectionPermitted.ps1 must run under Windows PowerShell 5.1, not PowerShell $($PSVersionTable.PSVersion): " +
-        "the shared INF writer (Write-OctopusVariablesToInf.ps1) corrupts non-ASCII text in synthesys.inf under PowerShell 7. " +
-        "Nothing was written. Run this step under Windows PowerShell 5.1."
-}
 
 $Section      = 'Campaign Manager'
 $Key          = 'LivePersonDetectionPermitted'
@@ -123,11 +113,17 @@ $params = @{
     CreateMissingSections = $true
 }
 
-& $writeInfScript @params -Confirm:$false -ErrorAction Stop
+$written = & $writeInfScript @params -PassThru -Confirm:$false -ErrorAction Stop
+
+# Read the value back with the encoding the writer chose before its edit, not PowerShell's Default
+# (UTF-8 under PowerShell 7). Detecting the encoding again on the new bytes can choose differently,
+# for example when the write removed the file's last non-UTF-8 byte (DEF-323).
+$infBytes = [System.IO.File]::ReadAllBytes($written.Path)
+$infText = $written.Encoding.GetString($infBytes, $written.PreambleLength, $infBytes.Length - $written.PreambleLength)
 
 $inSection = $false
 $current = $null
-foreach ($line in (Get-Content -LiteralPath $InfPath -Encoding Default -ErrorAction Stop)) {
+foreach ($line in ($infText -split "\r\n|\n|\r")) {
     if ($line -match '^\s*\[(.+)\]\s*$') {
         $inSection = ($matches[1] -eq $Section)
         continue
