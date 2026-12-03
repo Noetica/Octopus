@@ -221,7 +221,13 @@ if (-not (Test-Path -LiteralPath $InfPath)) {
 $resolvedPath = (Resolve-Path -LiteralPath $InfPath).Path
 $mappingsToApply = @($Mappings | ForEach-Object { ConvertTo-MappingObject -Mapping $_ })
 
-$fileBytes = [System.IO.File]::ReadAllBytes($resolvedPath)
+$provider = $null
+$drive = $null
+$filePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($resolvedPath, [ref]$provider, [ref]$drive)
+if ($provider.Name -ne 'FileSystem') {
+    throw "INF path must point to a file on the file system: $resolvedPath"
+}
+$fileBytes = [System.IO.File]::ReadAllBytes($filePath)
 
 # A byte order mark overrides -Encoding. It is kept as found and never added.
 $encodingName = $Encoding
@@ -338,7 +344,7 @@ $outputBytes = New-Object byte[] ($bom.Length + $bodyBytes.Length)
 
 $targetDescription = "$resolvedPath ($changes mappings)"
 if ($PSCmdlet.ShouldProcess($targetDescription, 'Update INF values')) {
-    [System.IO.File]::WriteAllBytes($resolvedPath, $outputBytes)
+    [System.IO.File]::WriteAllBytes($filePath, $outputBytes)
     Write-Host "Updated INF file: $resolvedPath"
     Write-Host "Mappings applied: $changes"
 }
