@@ -156,7 +156,7 @@ function Find-SectionBounds {
     $end = $Lines.Count - 1
 
     for ($index = 0; $index -lt $Lines.Count; $index++) {
-        if ($Lines[$index].Text -match $sectionHeaderPattern) {
+        if ($fileEncoding.GetString($carrier.GetBytes($Lines[$index].Text)) -match $sectionHeaderPattern) {
             if ($matches[1] -eq $SectionName) {
                 $start = $index
                 break
@@ -169,7 +169,7 @@ function Find-SectionBounds {
     }
 
     for ($index = $start + 1; $index -lt $Lines.Count; $index++) {
-        if ($Lines[$index].Text -match $sectionHeaderPattern) {
+        if ($fileEncoding.GetString($carrier.GetBytes($Lines[$index].Text)) -match $sectionHeaderPattern) {
             $end = $index - 1
             break
         }
@@ -280,11 +280,10 @@ $changes = 0
 
 foreach ($mapping in $mappingsToApply) {
     $section = ConvertTo-CarrierText -Text $mapping.Section -FileEncoding $fileEncoding -Carrier $carrier -Description "Section name [$($mapping.Section)]"
-    $key = ConvertTo-CarrierText -Text $mapping.Key -FileEncoding $fileEncoding -Carrier $carrier -Description "Key name $($mapping.Key)"
     $replacementValue = Get-OctopusVariableValue -Name $mapping.VariableName
     $newLineText = ConvertTo-CarrierText -Text "$($mapping.Key)=$replacementValue" -FileEncoding $fileEncoding -Carrier $carrier -Description "Value for [$($mapping.Section)] $($mapping.Key)"
 
-    $sectionBounds = Find-SectionBounds -Lines $updatedLines -SectionName $section
+    $sectionBounds = Find-SectionBounds -Lines $updatedLines -SectionName $mapping.Section
     if ($null -eq $sectionBounds) {
         if (-not $CreateMissingSections) {
             throw "Section [$($mapping.Section)] was not found. Use -CreateMissingSections to add it."
@@ -300,11 +299,11 @@ foreach ($mapping in $mappingsToApply) {
         continue
     }
 
-    $keyPattern = '^\s*' + [regex]::Escape($key) + '\s*='
+    $keyPattern = '^\s*' + [regex]::Escape($mapping.Key) + '\s*='
     $targetIndex = -1
 
     for ($index = $sectionBounds.Start + 1; $index -le $sectionBounds.End; $index++) {
-        if ($updatedLines[$index].Text -match $keyPattern) {
+        if ($fileEncoding.GetString($carrier.GetBytes($updatedLines[$index].Text)) -match $keyPattern) {
             $targetIndex = $index
             break
         }
