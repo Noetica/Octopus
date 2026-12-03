@@ -8,8 +8,8 @@ if ([string]::IsNullOrWhiteSpace($defaultCountryCode)) {
     exit 1
 }
 
-# Validate defaultCountryCode format: +{digits}
-if ($defaultCountryCode -notmatch '^\+\d+$') {
+# Validate defaultCountryCode format: +{digits}. [0-9], not \d: \d also accepts non-ASCII digits.
+if ($defaultCountryCode -notmatch '^\+[0-9]+$') {
     Write-Error "DefaultCountryCode in Octopus variables must match the pattern '+{digits}' (e.g., +44, +1). Current value is: '$defaultCountryCode'"
     exit 1
 }
@@ -44,6 +44,23 @@ if ($codePage) {
 $preamble = $carrier.GetPreamble()
 $body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
 
+# Lines are matched as text in the file's real encoding, so a byte such as Windows-1252 85 (an
+# ellipsis) is not taken for whitespace. A BOM-marked file is already decoded. A BOM-less file is
+# UTF-8 if it is valid UTF-8 and holds non-ASCII text, otherwise the system ANSI code page.
+# This is the same rule as Write-OctopusVariablesToInf.ps1.
+$matchEncoding = $null
+if (-not $codePage) {
+    try {
+        $asUtf8 = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($fileBytes)
+        if ($asUtf8 -match '[^\x00-\x7F]') { $matchEncoding = [System.Text.Encoding]::UTF8 }
+    }
+    catch [System.Text.DecoderFallbackException] { }
+    if ($null -eq $matchEncoding) {
+        if ($PSVersionTable.PSEdition -eq 'Core') { $matchEncoding = [System.Text.Encoding]::GetEncoding(0) }
+        else { $matchEncoding = [System.Text.Encoding]::Default }
+    }
+}
+
 $content = @()
 $endings = @()
 $position = 0
@@ -62,6 +79,11 @@ if ($position -lt $body.Length) {
 $firstEnding = [regex]::Match($body, "\r\n|\n|\r")
 $newLine = if ($firstEnding.Success) { $firstEnding.Value } else { "`r`n" }
 
+$matchText = foreach ($line in $content) {
+    if ($matchEncoding) { $matchEncoding.GetString($latin1.GetBytes($line)) } else { $line }
+}
+$matchText = @($matchText)
+
 $inSection = $false
 $sectionLine = -1
 $linesToReplace = @()
@@ -70,17 +92,17 @@ Write-Host "Scanning $iniFilePath..."
 
 # Scan for [Predictive] section and find DefaultCountryCode lines
 for ($i = 0; $i -lt $content.Count; $i++) {
-    if ($content[$i] -match '^\s*\[Predictive\]\s*$') {
+    if ($matchText[$i] -match '^\s*\[Predictive\]\s*$') {
         # Found the [Predictive] section header (allowing whitespace)
         $inSection = $true
         $sectionLine = $i
         Write-Host "Found [Predictive] section at line $($i + 1)"
     }
-    elseif ($inSection -and $content[$i] -match '^\[.*\]') {
-        # Hit another section, stop scanning
+    elseif ($inSection -and $matchText[$i] -match '^\s*\[.*\]') {
+        # Hit another section, stop scanning (headers may be indented, as for [Predictive])
         break
     }
-    elseif ($inSection -and $content[$i] -match '^DefaultCountryCode=') {
+    elseif ($inSection -and $matchText[$i] -match '^DefaultCountryCode=') {
         # Found DefaultCountryCode variable (ignores lines starting with ";")
         Write-Host "Found DefaultCountryCode at line $($i + 1)"
         $linesToReplace += $i

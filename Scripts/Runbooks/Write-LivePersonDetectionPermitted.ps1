@@ -115,9 +115,42 @@ $params = @{
 
 & $writeInfScript @params -Confirm:$false -ErrorAction Stop
 
+# Read the value back using the writer's encoding rules, not PowerShell's Default (UTF-8 under
+# PowerShell 7), so a correct write is never reported as a failure (DEF-323):
+#   - a byte order mark names the encoding;
+#   - otherwise a file that is valid UTF-8 and holds non-ASCII text is UTF-8;
+#   - otherwise the system ANSI code page.
+$infBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $InfPath -ErrorAction Stop).ProviderPath)
+$prefix = [BitConverter]::ToString($infBytes, 0, [Math]::Min(4, $infBytes.Length))
+$bomCodePage = switch -Wildcard ($prefix) {
+    'FF-FE-00-00' { 12000; break }
+    '00-00-FE-FF' { 12001; break }
+    'EF-BB-BF*'   { 65001; break }
+    'FF-FE*'      { 1200; break }
+    'FE-FF*'      { 1201; break }
+}
+if ($bomCodePage) {
+    $readEncoding = [System.Text.Encoding]::GetEncoding($bomCodePage)
+    $preambleLength = $readEncoding.GetPreamble().Length
+}
+else {
+    $preambleLength = 0
+    $readEncoding = $null
+    try {
+        $asUtf8 = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($infBytes)
+        if ($asUtf8 -match '[^\x00-\x7F]') { $readEncoding = [System.Text.Encoding]::UTF8 }
+    }
+    catch [System.Text.DecoderFallbackException] { }
+    if ($null -eq $readEncoding) {
+        if ($PSVersionTable.PSEdition -eq 'Core') { $readEncoding = [System.Text.Encoding]::GetEncoding(0) }
+        else { $readEncoding = [System.Text.Encoding]::Default }
+    }
+}
+$infText = $readEncoding.GetString($infBytes, $preambleLength, $infBytes.Length - $preambleLength)
+
 $inSection = $false
 $current = $null
-foreach ($line in (Get-Content -LiteralPath $InfPath -Encoding Default -ErrorAction Stop)) {
+foreach ($line in ($infText -split "\r\n|\n|\r")) {
     if ($line -match '^\s*\[(.+)\]\s*$') {
         $inSection = ($matches[1] -eq $Section)
         continue

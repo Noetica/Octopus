@@ -104,7 +104,7 @@ Notes:
 - If `-InfPath` is omitted, the script uses Octopus variable `Noetica.Inf`.
 - Use `-WhatIf` to preview changes without writing.
 - If a key already exists in the section, it is replaced; otherwise it is added.
-- `-Encoding` (default `Default`) names the file's encoding. `Default` is the system ANSI code page (Windows-1252 on UK and US servers) under both PowerShell editions. A byte order mark in the file overrides it.
+- `-Encoding` (default `Default`) names the file's encoding. `Default` is the system ANSI code page (Windows-1252 on UK and US servers) under both PowerShell editions. A byte order mark in the file overrides it. With `Default`, a file with no BOM that is valid UTF-8 and holds non-ASCII text is treated as UTF-8, so it is never left in two encodings.
 - The script writes nothing if a value cannot be written in that encoding, or if the file is not valid in it.
 - A companion sample file is available at `Scripts/Runbooks/Write-OctopusVariablesToInf.sample.txt`.
 

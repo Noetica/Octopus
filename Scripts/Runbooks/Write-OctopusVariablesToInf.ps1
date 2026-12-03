@@ -20,6 +20,8 @@
     The file's encoding. A byte order mark in the file overrides it.
       Default  the system ANSI code page (Windows-1252 on UK and US servers), under both editions.
                PowerShell 7's own 'Default' is UTF-8, which is why this script does not use it.
+               Exception: a file with no BOM that is valid UTF-8 and holds non-ASCII text is
+               treated as UTF-8, so it is never left in two encodings.
       UTF8     UTF-8.
       Unicode  UTF-16 little-endian.
       ASCII    7-bit ASCII.
@@ -246,6 +248,21 @@ elseif ($fileBytes.Length -ge 2 -and $fileBytes[0] -eq 0xFF -and $fileBytes[1] -
 }
 elseif ($fileBytes.Length -ge 2 -and $fileBytes[0] -eq 0xFE -and $fileBytes[1] -eq 0xFF) {
     $encodingName = 'BigEndian'; $bomLength = 2
+}
+elseif ($Encoding -eq 'Default') {
+    # A BOM-less file that is valid UTF-8 and holds non-ASCII text is UTF-8: the earlier
+    # PowerShell 7 writer left some sites' files like this. Windows-1252 text with accented
+    # characters is almost never valid UTF-8, so this does not misread ANSI files.
+    # Otherwise the file is ANSI. Writing ANSI into a UTF-8 file would leave it in two encodings.
+    try {
+        $asUtf8 = (Get-StrictEncoding -Name 'UTF8').GetString($fileBytes)
+        if ($asUtf8 -match '[^\x00-\x7F]') {
+            $encodingName = 'UTF8'
+        }
+    }
+    catch [System.Text.DecoderFallbackException] {
+        # Not valid UTF-8: keep the ANSI code page.
+    }
 }
 
 $fileEncoding = Get-StrictEncoding -Name $encodingName
