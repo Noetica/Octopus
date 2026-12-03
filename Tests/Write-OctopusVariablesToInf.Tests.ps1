@@ -179,7 +179,17 @@ $in = ConvertTo-Bytes @([byte[]](0xFF, 0xFE), $utf16.GetBytes("[System]`r`nTenan
 $expected = ConvertTo-Bytes @([byte[]](0xFF, 0xFE), $utf16.GetBytes("[System]`r`nTenantName=Caf" + [char]0xE9 + "`r`nKey=new`r`n"))
 Assert-Bytes 'UTF-16 LE file with BOM is preserved' $expected (Invoke-Writer $in @('System|Key|K') @{ K = 'new' })
 
-# 13. -WhatIf writes nothing.
+# 13. Several mappings in one call: one creates a section, the next inserts into it, a third replaces.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF, 'A=old', $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF, 'A=1', $CRLF, $CRLF, '[New]', $CRLF, 'X=2', $CRLF, 'Y=3', $CRLF)
+Assert-Bytes 'Several mappings in one call' $expected (Invoke-Writer $in @('New|X|X', 'New|Y|Y', 'System|A|A') @{ X = '2'; Y = '3'; A = '1' } @{ CreateMissingSections = $true })
+
+# 14. A zero-byte file gets the section with CRLF endings.
+$in = New-Object byte[] 0
+$expected = ConvertTo-Bytes @('[New]', $CRLF, 'Key=v', $CRLF)
+Assert-Bytes 'Zero-byte file with -CreateMissingSections' $expected (Invoke-Writer $in @('New|Key|K') @{ K = 'v' } @{ CreateMissingSections = $true })
+
+# 15. -WhatIf writes nothing.
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF)
 Assert-Bytes '-WhatIf leaves the file unchanged' $in (Invoke-Writer $in @('System|Key|K') @{ K = 'new' } @{ WhatIf = $true })
 
