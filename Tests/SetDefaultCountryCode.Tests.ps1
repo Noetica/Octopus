@@ -1,0 +1,94 @@
+<#
+.SYNOPSIS
+    Byte-level tests for Scripts/Runbooks/SetDefaultCountryCode.ps1 (DEF-323).
+
+.DESCRIPTION
+    Setting [Predictive] DefaultCountryCode must leave every other byte of the INF as it was, under
+    Windows PowerShell 5.1 and PowerShell 7. Run under both editions:
+
+        powershell -NoProfile -File .\Tests\SetDefaultCountryCode.Tests.ps1
+        pwsh       -NoProfile -File .\Tests\SetDefaultCountryCode.Tests.ps1
+
+    Exits 0 when every case passes, 1 otherwise. Pure ASCII; fixtures are built from byte values.
+#>
+
+$ErrorActionPreference = 'Stop'
+
+$runbook = Join-Path (Split-Path -Parent $PSScriptRoot) 'Scripts\Runbooks\SetDefaultCountryCode.ps1'
+. (Join-Path $PSScriptRoot 'InfTestHelpers.ps1')
+
+function Invoke-Runbook {
+    # Writes $Bytes to a temp INF, runs the runbook, returns the resulting bytes and exit code.
+    param(
+        [byte[]]$Bytes,
+        [string]$CountryCode
+    )
+
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-" + [guid]::NewGuid().ToString('N') + '.inf')
+    [System.IO.File]::WriteAllBytes($path, $Bytes)
+    $OctopusParameters = @{ 'Tenant.DefaultCountryCode' = $CountryCode; 'Noetica.Inf' = $path }
+    $err = $null
+    $global:LASTEXITCODE = 0
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $runbook 6>$null 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { $err = "exit code $LASTEXITCODE" }
+    }
+    catch {
+        $err = $_
+    }
+    $after = [System.IO.File]::ReadAllBytes($path)
+    Remove-Item -LiteralPath $path -Force
+    return [PSCustomObject]@{ Bytes = $after; Error = $err }
+}
+
+Write-Host "SetDefaultCountryCode.ps1 tests under PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+
+# 1. The DEF-323 report: an unrelated Windows-1252 line survives.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF)
+Assert-Bytes 'Windows-1252 byte on an unrelated line is preserved' $expected (Invoke-Runbook $in '+44')
+
+# 2. Every byte value except CR and LF survives on an unrelated line.
+$all = [byte[]](0..255 | Where-Object { $_ -ne 10 -and $_ -ne 13 })
+$in = ConvertTo-Bytes @('[Other]', $CRLF, 'Blob=', $all, $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+$expected = ConvertTo-Bytes @('[Other]', $CRLF, 'Blob=', $all, $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF)
+Assert-Bytes 'All 254 non-newline byte values on an unrelated line are preserved' $expected (Invoke-Runbook $in '+44')
+
+# 3. A missing key is inserted after the section header, using the file's LF endings.
+$in = ConvertTo-Bytes @('[Predictive]', $LF, 'A=1', $LF)
+$expected = ConvertTo-Bytes @('[Predictive]', $LF, 'DefaultCountryCode=+44', $LF, 'A=1', $LF)
+Assert-Bytes 'Missing key is inserted after the header with LF endings' $expected (Invoke-Runbook $in '+44')
+
+# 4. A file without a trailing newline keeps that shape.
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1')
+$expected = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+44')
+Assert-Bytes 'Missing trailing newline is not added' $expected (Invoke-Runbook $in '+44')
+
+# 5. Mixed line endings keep each line's own terminator.
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'A=1', $LF, 'DefaultCountryCode=+1', $CR, 'B=2', $CRLF)
+$expected = ConvertTo-Bytes @('[Predictive]', $CRLF, 'A=1', $LF, 'DefaultCountryCode=+44', $CR, 'B=2', $CRLF)
+Assert-Bytes 'Mixed line endings are preserved line by line' $expected (Invoke-Runbook $in '+44')
+
+# 6. A header with no line ending at the end of the file gains one before the inserted key.
+$in = ConvertTo-Bytes @('A=1', $CRLF, '[Predictive]')
+$expected = ConvertTo-Bytes @('A=1', $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF)
+Assert-Bytes 'Key inserted after an unterminated last-line header' $expected (Invoke-Runbook $in '+44')
+
+# 7. Existing behaviour: every DefaultCountryCode line in the section is replaced.
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF, 'DefaultCountryCode=+2', $CRLF, '[Next]', $CRLF, 'DefaultCountryCode=+9', $CRLF)
+$expected = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF, 'DefaultCountryCode=+44', $CRLF, '[Next]', $CRLF, 'DefaultCountryCode=+9', $CRLF)
+Assert-Bytes 'Every DefaultCountryCode line in [Predictive] is replaced, others are not' $expected (Invoke-Runbook $in '+44')
+
+# 8. Existing behaviour: a missing [Predictive] section fails and writes nothing.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'A=1', $CRLF)
+Assert-Throws 'Missing [Predictive] section fails and the file is unchanged' $in (Invoke-Runbook $in '+44') '*exit code 1*'
+
+# 9. Existing behaviour: a malformed code fails and writes nothing.
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+Assert-Throws 'Malformed country code fails and the file is unchanged' $in (Invoke-Runbook $in '44') '*exit code 1*'
+
+Write-Host ""
+Write-Host "$script:passes passed, $script:failures failed"
+if ($script:failures -gt 0) { exit 1 }
+exit 0
