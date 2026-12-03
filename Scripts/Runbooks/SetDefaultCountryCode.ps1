@@ -25,7 +25,8 @@ if (-not (Test-Path $iniFilePath)) {
 # under Windows PowerShell 5.1 and PowerShell 7 (DEF-323). Get-Content -Encoding Default reads UTF-8
 # under PowerShell 7 and corrupted Windows-1252 text. The value written is ASCII (+digits).
 $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-$body = $latin1.GetString([System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $iniFilePath).Path))
+$filePath = (Resolve-Path -LiteralPath $iniFilePath -ErrorAction Stop).ProviderPath
+$body = $latin1.GetString([System.IO.File]::ReadAllBytes($filePath))
 
 $content = @()
 $endings = @()
@@ -97,7 +98,7 @@ for ($i = 0; $i -lt $content.Count; $i++) {
 }
 
 try {
-    [System.IO.File]::WriteAllBytes((Resolve-Path -LiteralPath $iniFilePath).Path, $latin1.GetBytes($newContent.ToString()))
+    [System.IO.File]::WriteAllBytes($filePath, $latin1.GetBytes($newContent.ToString()))
     Write-Host "Updated successfully. DefaultCountryCode=$defaultCountryCode"
 }
 catch {
