@@ -133,6 +133,61 @@ $in = ConvertTo-Bytes @('[Caf', $eAcuteUtf8, ']', $LF, 'Key=old', $LF)
 $expected = ConvertTo-Bytes @('[Caf', $eAcuteUtf8, ']', $LF, 'Key=new', $LF)
 Assert-Bytes 'Non-ASCII section name in a BOM-less UTF-8 file is matched' $expected (Invoke-Writer $in @(('Caf' + [char]0xE9 + '|Key|K')) @{ K = 'new' })
 
+function Assert-IoFailureStops {
+    # Runs the writer in a new process of this PowerShell edition, with the default error preference
+    # and no enclosing try (as an Octopus step does), while $Arrange makes the file fail to read or
+    # write. An enclosing try would turn the error into a stop and hide the bug.
+    # Passes only if the run fails, returns no -PassThru result, and the bytes survive.
+    param([string]$Name, [byte[]]$Original, [scriptblock]$Arrange, [scriptblock]$Release)
+
+    $id = [guid]::NewGuid().ToString('N')
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-$id.inf")
+    $wrapper = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-$id.ps1")
+    [System.IO.File]::WriteAllBytes($path, $Original)
+    Set-Content -LiteralPath $wrapper -Encoding ASCII -Value @(
+        '$OctopusParameters = @{ K = ''v'' }'
+        "`$r = & '$writer' -InfPath '$path' -Mappings @('New|Key|K') -CreateMissingSections -PassThru -Confirm:`$false"
+        'if ($null -ne $r) { ''PASSTHRU-RETURNED'' }'
+    )
+    $exe = (Get-Process -Id $PID).Path
+    $state = & $Arrange $path
+    try {
+        # Windows PowerShell 5.1 turns the child's stderr into an error record; do not stop on it here.
+        $ErrorActionPreference = 'Continue'
+        $output = & $exe -NoProfile -NonInteractive -File $wrapper 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        & $Release $path $state
+    }
+    $after = [System.IO.File]::ReadAllBytes($path)
+    Remove-Item -LiteralPath $path, $wrapper -Force
+    $unchanged = ((Format-Bytes $after) -eq (Format-Bytes $Original))
+    $passThru = $output -match 'PASSTHRU-RETURNED'
+    if ($exitCode -ne 0 -and -not $passThru -and $unchanged) {
+        $script:passes++
+        Write-Host "PASS  $Name" -ForegroundColor Green
+    }
+    else {
+        $script:failures++
+        Write-Host "FAIL  $Name" -ForegroundColor Red
+        Write-Host "      exit code: $exitCode; PassThru returned: $passThru; file unchanged: $unchanged"
+    }
+}
+
+# 18. A failed read stops the writer before it writes anything (third review, finding 1).
+#     The file is held open with no sharing, so the writer cannot read it.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF)
+Assert-IoFailureStops 'Failed read stops the writer and the file is unchanged' $in `
+    { param($p) [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None') } `
+    { param($p, $stream) $stream.Dispose() }
+
+# 19. A failed write stops the writer: no success message and no -PassThru result (third review, finding 2).
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF)
+Assert-IoFailureStops 'Failed write on a read-only file stops the writer' $in `
+    { param($p) Set-ItemProperty -LiteralPath $p -Name IsReadOnly -Value $true } `
+    { param($p, $s) Set-ItemProperty -LiteralPath $p -Name IsReadOnly -Value $false }
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }
