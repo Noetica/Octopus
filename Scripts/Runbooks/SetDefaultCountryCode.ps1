@@ -142,11 +142,33 @@ for ($i = 0; $i -lt $content.Count; $i++) {
     }
 }
 
+# Never write the live INF in place: a write that failed partway would truncate it. Stage the whole
+# output in a new file in the same directory, then replace the INF with it in one step (DEF-323).
+# File.Replace keeps the INF's ACL and attributes.
+$stagingPath = Join-Path (Split-Path -Parent $filePath) ('.' + [System.IO.Path]::GetFileName($filePath) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
 try {
-    [System.IO.File]::WriteAllBytes($filePath, ($preamble + $carrier.GetBytes($newContent.ToString())))
+    [System.IO.File]::WriteAllBytes($stagingPath, ($preamble + $carrier.GetBytes($newContent.ToString())))
+    # Another process, such as a virus scanner, can hold the INF or the new file open for a moment,
+    # and the replace then fails with an IOException. Retry a few times; the INF is untouched until a
+    # replace succeeds. [NullString]::Value passes a real null (no backup): PowerShell turns $null
+    # into an empty string for a .NET string parameter.
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            [System.IO.File]::Replace($stagingPath, $filePath, [NullString]::Value)
+            break
+        }
+        catch {
+            $cause = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+            if ($cause -isnot [System.IO.IOException] -or $attempt -ge 5) { throw }
+            Start-Sleep -Milliseconds (200 * $attempt)
+        }
+    }
     Write-Host "Updated successfully. DefaultCountryCode=$defaultCountryCode"
 }
 catch {
-    Write-Error "Failed to update ${iniFilePath}: $($_.Exception.Message)"
+    if (Test-Path -LiteralPath $stagingPath) {
+        Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Error "Failed to update ${iniFilePath}: $($_.Exception.Message) The INF is unchanged."
     exit 1
 }

@@ -376,12 +376,36 @@ $outputBytes = New-Object byte[] ($bom.Length + $bodyBytes.Length)
 
 $targetDescription = "$resolvedPath ($changes mappings)"
 if ($PSCmdlet.ShouldProcess($targetDescription, 'Update INF values')) {
-    # Rethrow, so success output and the -PassThru result come only after the write succeeds.
+    # Never write the live INF in place: a write that failed partway would truncate it. Stage the
+    # whole output in a new file in the same directory, then replace the INF with it in one step.
+    # File.Replace keeps the INF's ACL and attributes, and fails on a read-only INF.
+    # Rethrow, so success output and the -PassThru result come only after the replace succeeds.
+    $stagingPath = Join-Path (Split-Path -Parent $filePath) ('.' + [System.IO.Path]::GetFileName($filePath) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
-        [System.IO.File]::WriteAllBytes($filePath, $outputBytes)
+        [System.IO.File]::WriteAllBytes($stagingPath, $outputBytes)
+        # Another process, such as a virus scanner, can hold the INF or the new file open for a
+        # moment, and the replace then fails with an IOException. Retry a few times; the INF is
+        # untouched until a replace succeeds. [NullString]::Value passes a real null (no backup):
+        # PowerShell turns $null into an empty string for a .NET string parameter.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                [System.IO.File]::Replace($stagingPath, $filePath, [NullString]::Value)
+                break
+            }
+            catch {
+                $cause = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+                if ($cause -isnot [System.IO.IOException] -or $attempt -ge 5) { throw }
+                Start-Sleep -Milliseconds (200 * $attempt)
+            }
+        }
     }
     catch {
-        throw "Could not write INF file ${filePath}: $(if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message })"
+        throw "Could not write INF file ${filePath}: $(if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }) The INF is unchanged."
+    }
+    finally {
+        if (Test-Path -LiteralPath $stagingPath) {
+            Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue
+        }
     }
     Write-Host "Updated INF file: $resolvedPath"
     Write-Host "Mappings applied: $changes"
