@@ -21,12 +21,16 @@ function Invoke-Runbook {
     # Writes $Bytes to a temp INF, runs the runbook, returns the resulting bytes and exit code.
     param(
         [byte[]]$Bytes,
-        [string]$CountryCode
+        [string]$CountryCode,
+        # Pass Noetica.Inf as a wildcard that matches only this file, such as def32?-<guid>.inf.
+        [switch]$Wildcard
     )
 
     $path = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-" + [guid]::NewGuid().ToString('N') + '.inf')
     [System.IO.File]::WriteAllBytes($path, $Bytes)
-    $OctopusParameters = @{ 'Tenant.DefaultCountryCode' = $CountryCode; 'Noetica.Inf' = $path }
+    $infSetting = $path
+    if ($Wildcard) { $infSetting = $path.Replace('def323-', 'def32?-') }
+    $OctopusParameters = @{ 'Tenant.DefaultCountryCode' = $CountryCode; 'Noetica.Inf' = $infSetting }
     $err = $null
     $global:LASTEXITCODE = 0
     try {
@@ -106,6 +110,15 @@ Assert-Throws 'Non-ASCII digits are refused and the file is unchanged' $in (Invo
 $in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF, ' [Other]', $CRLF, 'DefaultCountryCode=+9', $CRLF)
 $expected = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF, ' [Other]', $CRLF, 'DefaultCountryCode=+9', $CRLF)
 Assert-Bytes 'Indented header ends the [Predictive] section' $expected (Invoke-Runbook $in '+44')
+
+# 14. A Noetica.Inf wildcard that matches one file still works, as it did before the PR (second review, finding 2).
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+$expected = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF)
+Assert-Bytes 'Wildcard path that matches one file is updated' $expected (Invoke-Runbook $in '+44' -Wildcard)
+
+# 15. A code with a trailing line feed is refused and nothing is written (second review, finding 3).
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+Assert-Throws 'Code with a trailing line feed is refused and the file is unchanged' $in (Invoke-Runbook $in "+44`n") '*exit code 1*'
 
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"

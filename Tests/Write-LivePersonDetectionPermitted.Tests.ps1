@@ -69,6 +69,32 @@ $in = ConvertTo-Bytes @('[System]', $CRLF, 'A=1', $CRLF)
 $expected = ConvertTo-Bytes @('[System]', $CRLF, 'A=1', $CRLF, $CRLF, '[Campaign Manager]', $CRLF, 'LivePersonDetectionPermitted=yes', $CRLF)
 Assert-Bytes 'Missing section is created and verified' $expected (Invoke-Runbook $in 'yes')
 
+# 6. A write that changes what encoding detection would pick still verifies (second review, finding 1).
+#    Before the write the file is Windows-1252: its only non-UTF-8 byte is the E9 in the old value.
+#    C2 A0 is then "A-circumflex, no-break space", so line 1 is not a header. After the write the
+#    bytes happen to be valid UTF-8, where C2 A0 is a no-break space and line 1 would be a header.
+$in = ConvertTo-Bytes @([byte[]](0xC2, 0xA0), '[Campaign Manager]', $CRLF, 'LivePersonDetectionPermitted=no', $CRLF, '[Campaign Manager]', $CRLF, 'LivePersonDetectionPermitted=old', $eAcute, $CRLF)
+$expected = ConvertTo-Bytes @([byte[]](0xC2, 0xA0), '[Campaign Manager]', $CRLF, 'LivePersonDetectionPermitted=no', $CRLF, '[Campaign Manager]', $CRLF, 'LivePersonDetectionPermitted=yes', $CRLF)
+Assert-Bytes 'Write that makes the file valid UTF-8 still verifies' $expected (Invoke-Runbook $in 'yes')
+
+# 7. The writer reports the encoding it chose (-PassThru), which the read-back uses.
+$writer = Join-Path (Split-Path -Parent $PSScriptRoot) 'Scripts\Runbooks\Write-OctopusVariablesToInf.ps1'
+$path = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-" + [guid]::NewGuid().ToString('N') + '.inf')
+[System.IO.File]::WriteAllBytes($path, (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcuteUtf8, $CRLF)))
+$OctopusParameters = @{ K = 'v' }
+$result = $null
+try { $result = & $writer -InfPath $path -Mappings @('System|Key|K') -PassThru -Confirm:$false 6>$null } catch { }
+Remove-Item -LiteralPath $path -Force
+if ($null -ne $result -and $result.Encoding.WebName -eq 'utf-8' -and $result.PreambleLength -eq 0) {
+    $script:passes++
+    Write-Host "PASS  Writer -PassThru reports the encoding it chose" -ForegroundColor Green
+}
+else {
+    $script:failures++
+    Write-Host "FAIL  Writer -PassThru reports the encoding it chose" -ForegroundColor Red
+    Write-Host "      result: $($result | Out-String)"
+}
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }
