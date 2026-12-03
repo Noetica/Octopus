@@ -26,7 +26,23 @@ if (-not (Test-Path $iniFilePath)) {
 # under PowerShell 7 and corrupted Windows-1252 text. The value written is ASCII (+digits).
 $latin1 = [System.Text.Encoding]::GetEncoding(28591)
 $filePath = (Resolve-Path -LiteralPath $iniFilePath -ErrorAction Stop).ProviderPath
-$body = $latin1.GetString([System.IO.File]::ReadAllBytes($filePath))
+$fileBytes = [System.IO.File]::ReadAllBytes($filePath)
+# BOM-less files keep the byte carrier. For Unicode files, scan decoded lines
+# and restore the original preamble. Check four-byte BOMs before UTF-16.
+$prefix = [BitConverter]::ToString($fileBytes, 0, [Math]::Min(4, $fileBytes.Length))
+$codePage = switch -Wildcard ($prefix) {
+    'FF-FE-00-00' { 12000; break }
+    '00-00-FE-FF' { 12001; break }
+    'EF-BB-BF*'   { 65001; break }
+    'FF-FE*'      { 1200; break }
+    'FE-FF*'      { 1201; break }
+}
+$carrier = $latin1
+if ($codePage) {
+    $carrier = [Text.Encoding]::GetEncoding($codePage, [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback)
+}
+$preamble = $carrier.GetPreamble()
+$body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
 
 $content = @()
 $endings = @()
@@ -98,7 +114,7 @@ for ($i = 0; $i -lt $content.Count; $i++) {
 }
 
 try {
-    [System.IO.File]::WriteAllBytes($filePath, $latin1.GetBytes($newContent.ToString()))
+    [System.IO.File]::WriteAllBytes($filePath, ($preamble + $carrier.GetBytes($newContent.ToString())))
     Write-Host "Updated successfully. DefaultCountryCode=$defaultCountryCode"
 }
 catch {
