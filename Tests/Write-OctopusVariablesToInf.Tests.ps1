@@ -122,6 +122,17 @@ Assert-Bytes 'Zero-byte file with -CreateMissingSections' $expected (Invoke-Writ
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF)
 Assert-Bytes '-WhatIf leaves the file unchanged' $in (Invoke-Writer $in @('System|Key|K') @{ K = 'new' } @{ WhatIf = $true })
 
+# 16. A BOM-less file that is valid UTF-8 with non-ASCII text stays UTF-8 under -Encoding Default.
+#     The old PowerShell 7 writer left some sites' INF files like this (PR #65 review, finding 1).
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcuteUtf8, $CRLF, 'Owner=old', $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcuteUtf8, $CRLF, 'Owner=Andr', $eAcuteUtf8, $CRLF)
+Assert-Bytes 'BOM-less UTF-8 file is detected and written as UTF-8' $expected (Invoke-Writer $in @('System|Owner|O') @{ O = 'Andr' + [char]0xE9 })
+
+# 17. A BOM-less UTF-8 file with a non-ASCII section name is matched in UTF-8.
+$in = ConvertTo-Bytes @('[Caf', $eAcuteUtf8, ']', $LF, 'Key=old', $LF)
+$expected = ConvertTo-Bytes @('[Caf', $eAcuteUtf8, ']', $LF, 'Key=new', $LF)
+Assert-Bytes 'Non-ASCII section name in a BOM-less UTF-8 file is matched' $expected (Invoke-Writer $in @(('Caf' + [char]0xE9 + '|Key|K')) @{ K = 'new' })
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }

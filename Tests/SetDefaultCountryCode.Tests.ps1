@@ -88,6 +88,25 @@ Assert-Throws 'Missing [Predictive] section fails and the file is unchanged' $in
 $in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
 Assert-Throws 'Malformed country code fails and the file is unchanged' $in (Invoke-Runbook $in '44') '*exit code 1*'
 
+# 10. A Windows-1252 ellipsis (byte 85) before "[Predictive]" is text, not whitespace (PR #65 review, finding 2).
+$in = ConvertTo-Bytes @('[Other]', $CRLF, 0x85, '[Predictive]', $CRLF, 'DefaultCountryCode=+7', $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+$expected = ConvertTo-Bytes @('[Other]', $CRLF, 0x85, '[Predictive]', $CRLF, 'DefaultCountryCode=+7', $CRLF, '[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF)
+Assert-Bytes 'Windows-1252 ellipsis before a header is not whitespace' $expected (Invoke-Runbook $in '+44')
+
+# 11. A UTF-8 no-break space (C2 A0) before the header is whitespace in a BOM-less UTF-8 file (finding 2).
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcuteUtf8, $CRLF, [byte[]](0xC2, 0xA0), '[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcuteUtf8, $CRLF, [byte[]](0xC2, 0xA0), '[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF)
+Assert-Bytes 'UTF-8 no-break space before the header is whitespace' $expected (Invoke-Runbook $in '+44')
+
+# 12. Only ASCII digits are accepted: Arabic-Indic digits are refused and nothing is written (finding 3).
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
+Assert-Throws 'Non-ASCII digits are refused and the file is unchanged' $in (Invoke-Runbook $in ('+' + [char]0x0664 + [char]0x0664)) '*exit code 1*'
+
+# 13. A header indented with a space ends [Predictive] (finding 5).
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF, ' [Other]', $CRLF, 'DefaultCountryCode=+9', $CRLF)
+$expected = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+44', $CRLF, ' [Other]', $CRLF, 'DefaultCountryCode=+9', $CRLF)
+Assert-Bytes 'Indented header ends the [Predictive] section' $expected (Invoke-Runbook $in '+44')
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }
