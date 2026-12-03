@@ -52,6 +52,14 @@ function Get-Others {
     return @(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $_.Name -ne 'synthesys.inf' } | ForEach-Object Name)
 }
 
+function Get-AccessSddl([string]$File) {
+    # The file's access rules (DACL) as SDDL, through .NET so no module is needed.
+    $access = [System.Security.AccessControl.AccessControlSections]::Access
+    if ($PSVersionTable.PSEdition -eq 'Core') { $security = [System.IO.FileSystemAclExtensions]::GetAccessControl((New-Object System.IO.FileInfo($File)), $access) }
+    else { $security = [System.IO.File]::GetAccessControl($File, $access) }
+    return $security.GetSecurityDescriptorSddlForm($access)
+}
+
 function Test-SameBytes([byte[]]$A, [byte[]]$B) {
     return ([Convert]::ToBase64String($A) -ceq [Convert]::ToBase64String($B))
 }
@@ -193,14 +201,14 @@ $r = Invoke-Safely -Arrange {
     param($dir, $path)
     & icacls.exe $dir /grant '*S-1-1-0:(OI)(CI)R' | Out-Null
     & icacls.exe $path /inheritance:r /grant:r "*${sid}:F" | Out-Null
-    $script:infSddl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access')
+    $script:infSddl = Get-AccessSddl $path
 } -ReplaceAction {
     param($s, $d, $b)
     $script:attempts++
-    $script:stagingSddl = (Get-Acl -LiteralPath $s).GetSecurityDescriptorSddlForm('Access')
+    $script:stagingSddl = Get-AccessSddl $s
     [System.IO.File]::Replace($s, $d, $b)
 }
-$finalSddl = (Get-Acl -LiteralPath $r.Path).GetSecurityDescriptorSddlForm('Access')
+$finalSddl = Get-AccessSddl $r.Path
 if ($null -eq $r.Error -and $script:stagingSddl -eq $script:infSddl -and $finalSddl -eq $script:infSddl -and $script:infSddl -notmatch 'WD') {
     Pass 'Staging file and final INF have the INF''s own access rules'
 }

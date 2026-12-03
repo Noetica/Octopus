@@ -201,7 +201,7 @@ try { & $writer -InfPath $path -Mappings @('System|TenantName|T') -Confirm:$fals
 $after = [System.IO.File]::ReadAllBytes($path)
 $leftovers = @(Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Force | Where-Object { $_.Name -ne 'synthesys.inf' })
 Remove-NoCreateDirectory $path
-Assert-Throws 'INF is not written in place: a failed staging write leaves it unchanged' $in ([PSCustomObject]@{ Bytes = $after; Error = $err }) '*Could not write*'
+Assert-Throws 'INF is not written in place: a failed staging write leaves it unchanged' $in ([PSCustomObject]@{ Bytes = $after; Error = $err }) '*The INF is unchanged*'
 if ($leftovers.Count -ne 0) {
     $script:failures++
     Write-Host "FAIL  No staging file is left behind ($($leftovers.Name -join ', '))" -ForegroundColor Red

@@ -107,6 +107,8 @@ Notes:
 - `-Encoding` (default `Default`) names the file's encoding. `Default` is the system ANSI code page (Windows-1252 on UK and US servers) under both PowerShell editions. A byte order mark in the file overrides it. With `Default`, a file with no BOM that is valid UTF-8 and holds non-ASCII text is treated as UTF-8, so it is never left in two encodings.
 - The script writes nothing if a value cannot be written in that encoding, or if the file is not valid in it.
 - `-PassThru` returns the file's `Path`, the `Encoding` the script chose and the `PreambleLength` (BOM bytes). To read the file back after writing, decode it with these. Detecting the encoding again on the new bytes can choose differently.
+- The INF is never written in place. The new content goes to a temporary file in the same folder, with the INF's own access rules, and then replaces the INF. The old INF is kept as a backup until the replace succeeds, and restored if Windows leaves the INF missing. The step therefore needs permission to create files in the INF's folder.
+- The script refuses, and writes nothing, if the INF is read-only or has more than one name (hard link).
 - A companion sample file is available at `Scripts/Runbooks/Write-OctopusVariablesToInf.sample.txt`.
 
 ### Using the sample mappings file
