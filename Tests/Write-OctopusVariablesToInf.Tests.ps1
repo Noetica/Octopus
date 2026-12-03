@@ -188,6 +188,43 @@ Assert-IoFailureStops 'Failed write on a read-only file stops the writer' $in `
     { param($p) Set-ItemProperty -LiteralPath $p -Name IsReadOnly -Value $true } `
     { param($p, $s) Set-ItemProperty -LiteralPath $p -Name IsReadOnly -Value $false }
 
+# 20. The writer never writes the live INF in place: it stages the output in a new file next to it,
+#     then replaces the INF (fourth review). A write that fails partway can then only damage the
+#     staging file. Windows offers no simple way to fail a write midway, so this case makes the
+#     staging file impossible to create while the INF stays writable in place. Writing in place
+#     would succeed here; staging must fail, write nothing, and leave no staging file behind.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=x', $CRLF, 'FinalSetting=on', $CRLF)
+$path = New-NoCreateDirectory $in
+$OctopusParameters = @{ T = 'new' }
+$err = $null
+try { & $writer -InfPath $path -Mappings @('System|TenantName|T') -Confirm:$false 6>$null | Out-Null } catch { $err = $_ }
+$after = [System.IO.File]::ReadAllBytes($path)
+$leftovers = @(Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Force | Where-Object { $_.Name -ne 'synthesys.inf' })
+Remove-NoCreateDirectory $path
+Assert-Throws 'INF is not written in place: a failed staging write leaves it unchanged' $in ([PSCustomObject]@{ Bytes = $after; Error = $err }) '*Could not write*'
+if ($leftovers.Count -ne 0) {
+    $script:failures++
+    Write-Host "FAIL  No staging file is left behind ($($leftovers.Name -join ', '))" -ForegroundColor Red
+}
+
+# 21. A successful staged write replaces the INF, leaves no staging file, and keeps the INF's
+#     read-only attribute unset and its other bytes unchanged.
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-dir-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $dir | Out-Null
+$path = Join-Path $dir 'synthesys.inf'
+[System.IO.File]::WriteAllBytes($path, (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=x', $CRLF, 'FinalSetting=on', $CRLF)))
+$OctopusParameters = @{ T = 'new' }
+& $writer -InfPath $path -Mappings @('System|TenantName|T') -Confirm:$false 6>$null | Out-Null
+$after = [System.IO.File]::ReadAllBytes($path)
+$names = @(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object Name)
+Remove-Item -LiteralPath $dir -Recurse -Force
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=new', $CRLF, 'FinalSetting=on', $CRLF)
+Assert-Bytes 'Staged write replaces the INF' $expected ([PSCustomObject]@{ Bytes = $after; Error = $null })
+if ($names.Count -ne 1) {
+    $script:failures++
+    Write-Host "FAIL  Only synthesys.inf remains after a staged write ($($names -join ', '))" -ForegroundColor Red
+}
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }

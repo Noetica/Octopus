@@ -78,3 +78,26 @@ $LF = [byte[]](10)
 $CR = [byte[]](13)
 $eAcute = 0xE9                       # e-acute in Windows-1252
 $eAcuteUtf8 = [byte[]](0xC3, 0xA9)   # e-acute in UTF-8
+
+function New-NoCreateDirectory {
+    # Creates a temp directory with $Bytes in synthesys.inf, then denies the current user "create
+    # files" (WD) on the directory only. The INF itself stays writable in place, but a new file,
+    # such as a staging file, cannot be created next to it. Returns the INF path.
+    param([byte[]]$Bytes)
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("def323-dir-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $path = Join-Path $dir 'synthesys.inf'
+    [System.IO.File]::WriteAllBytes($path, $Bytes)
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls.exe $dir /deny "*${sid}:(WD)" | Out-Null
+    return $path
+}
+
+function Remove-NoCreateDirectory {
+    # Lifts the deny set by New-NoCreateDirectory and deletes the directory.
+    param([string]$Path)
+    $dir = Split-Path -Parent $Path
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls.exe $dir /remove:d "*${sid}" | Out-Null
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}

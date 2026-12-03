@@ -120,6 +120,29 @@ Assert-Bytes 'Wildcard path that matches one file is updated' $expected (Invoke-
 $in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF)
 Assert-Throws 'Code with a trailing line feed is refused and the file is unchanged' $in (Invoke-Runbook $in "+44`n") '*exit code 1*'
 
+# 16. The runbook never writes the live INF in place (fourth review). See the writer's test 20:
+#     the staging file cannot be created, the INF stays writable in place, and must stay unchanged.
+$in = ConvertTo-Bytes @('[Predictive]', $CRLF, 'DefaultCountryCode=+1', $CRLF, 'FinalSetting=on', $CRLF)
+$path = New-NoCreateDirectory $in
+$OctopusParameters = @{ 'Tenant.DefaultCountryCode' = '+44'; 'Noetica.Inf' = $path }
+$err = $null
+$global:LASTEXITCODE = 0
+try {
+    $ErrorActionPreference = 'Continue'
+    & $runbook 6>$null 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { $err = "exit code $LASTEXITCODE" }
+}
+catch { $err = $_ }
+finally { $ErrorActionPreference = 'Stop' }
+$after = [System.IO.File]::ReadAllBytes($path)
+$leftovers = @(Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Force | Where-Object { $_.Name -ne 'synthesys.inf' })
+Remove-NoCreateDirectory $path
+Assert-Throws 'INF is not written in place: a failed staging write leaves it unchanged' $in ([PSCustomObject]@{ Bytes = $after; Error = $err }) '*exit code 1*'
+if ($leftovers.Count -ne 0) {
+    $script:failures++
+    Write-Host "FAIL  No staging file is left behind ($($leftovers.Name -join ', '))" -ForegroundColor Red
+}
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }
