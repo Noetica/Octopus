@@ -109,6 +109,8 @@ function Get-StrictEncoding {
         'UTF8'      { return New-Object System.Text.UTF8Encoding($false, $true) }
         'Unicode'   { return New-Object System.Text.UnicodeEncoding($false, $false, $true) }
         'BigEndian' { return New-Object System.Text.UnicodeEncoding($true, $false, $true) }
+        'UTF32LE'   { return New-Object System.Text.UTF32Encoding($false, $false, $true) }
+        'UTF32BE'   { return New-Object System.Text.UTF32Encoding($true, $false, $true) }
         'ASCII'     { return [System.Text.Encoding]::GetEncoding(20127, $encoderFallback, $decoderFallback) }
         default     { throw "Unsupported encoding '$Name'." }
     }
@@ -227,6 +229,12 @@ $bomLength = 0
 if ($fileBytes.Length -ge 3 -and $fileBytes[0] -eq 0xEF -and $fileBytes[1] -eq 0xBB -and $fileBytes[2] -eq 0xBF) {
     $encodingName = 'UTF8'; $bomLength = 3
 }
+elseif ($fileBytes.Length -ge 4 -and $fileBytes[0] -eq 0xFF -and $fileBytes[1] -eq 0xFE -and $fileBytes[2] -eq 0 -and $fileBytes[3] -eq 0) {
+    $encodingName = 'UTF32LE'; $bomLength = 4
+}
+elseif ($fileBytes.Length -ge 4 -and $fileBytes[0] -eq 0 -and $fileBytes[1] -eq 0 -and $fileBytes[2] -eq 0xFE -and $fileBytes[3] -eq 0xFF) {
+    $encodingName = 'UTF32BE'; $bomLength = 4
+}
 elseif ($fileBytes.Length -ge 2 -and $fileBytes[0] -eq 0xFF -and $fileBytes[1] -eq 0xFE) {
     $encodingName = 'Unicode'; $bomLength = 2
 }
@@ -238,8 +246,8 @@ $fileEncoding = Get-StrictEncoding -Name $encodingName
 
 # Carrier: the encoding the file's lines are held in while they are edited.
 # Byte-oriented encodings use Latin-1, which round-trips every byte unchanged.
-# UTF-16 has two-byte line endings, so it is carried as itself.
-if ($encodingName -eq 'Unicode' -or $encodingName -eq 'BigEndian') {
+# UTF-16 and UTF-32 use multibyte line endings, so each is carried as itself.
+if ($encodingName -in 'Unicode', 'BigEndian', 'UTF32LE', 'UTF32BE') {
     $carrier = $fileEncoding
 }
 else {
