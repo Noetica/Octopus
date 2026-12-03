@@ -20,8 +20,31 @@ if (-not (Test-Path $iniFilePath)) {
     exit 1
 }
 
-# Read file and initialize tracking variables
-$content = Get-Content $iniFilePath -Encoding Default
+# Read the file as bytes and hold it as Latin-1 text, which maps each byte to one character and back
+# unchanged. Every line other than DefaultCountryCode keeps its exact bytes and its own line ending,
+# under Windows PowerShell 5.1 and PowerShell 7 (DEF-323). Get-Content -Encoding Default reads UTF-8
+# under PowerShell 7 and corrupted Windows-1252 text. The value written is ASCII (+digits).
+$latin1 = [System.Text.Encoding]::GetEncoding(28591)
+$body = $latin1.GetString([System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $iniFilePath).Path))
+
+$content = @()
+$endings = @()
+$position = 0
+foreach ($match in [regex]::Matches($body, "\r\n|\n|\r")) {
+    $content += $body.Substring($position, $match.Index - $position)
+    $endings += $match.Value
+    $position = $match.Index + $match.Length
+}
+if ($position -lt $body.Length) {
+    # Last line with no line ending
+    $content += $body.Substring($position)
+    $endings += ''
+}
+
+# An inserted line uses the file's first line ending, or CRLF for a file with none.
+$firstEnding = [regex]::Match($body, "\r\n|\n|\r")
+$newLine = if ($firstEnding.Success) { $firstEnding.Value } else { "`r`n" }
+
 $inSection = $false
 $sectionLine = -1
 $linesToReplace = @()
@@ -53,24 +76,28 @@ if ($sectionLine -lt 0) {
     exit 1
 }
 
-# Build new content: replace existing or add new DefaultCountryCode
-$newContent = for ($i = 0; $i -lt $content.Count; $i++) {
+# Build new content: replace existing or add new DefaultCountryCode. Each line keeps its own ending.
+$newContent = New-Object System.Text.StringBuilder
+for ($i = 0; $i -lt $content.Count; $i++) {
     if ($linesToReplace -contains $i) {
         # Replace existing DefaultCountryCode line
-        "DefaultCountryCode=$defaultCountryCode"
+        [void]$newContent.Append("DefaultCountryCode=$defaultCountryCode").Append($endings[$i])
+    }
+    elseif ($linesToReplace.Count -eq 0 -and $i -eq $sectionLine) {
+        # Add DefaultCountryCode after [Predictive] header if it wasn't found.
+        # A header that is the unterminated last line gains a line ending first.
+        $headerEnding = if ($endings[$i] -eq '') { $newLine } else { $endings[$i] }
+        [void]$newContent.Append($content[$i]).Append($headerEnding)
+        [void]$newContent.Append("DefaultCountryCode=$defaultCountryCode").Append($newLine)
     }
     else {
         # Keep the original line
-        $content[$i]
-        # Add DefaultCountryCode after [Predictive] header if it wasn't found
-        if ($linesToReplace.Count -eq 0 -and $i -eq $sectionLine) {
-            "DefaultCountryCode=$defaultCountryCode"
-        }
+        [void]$newContent.Append($content[$i]).Append($endings[$i])
     }
 }
 
 try {
-    $newContent | Set-Content $iniFilePath -Encoding Default
+    [System.IO.File]::WriteAllBytes((Resolve-Path -LiteralPath $iniFilePath).Path, $latin1.GetBytes($newContent.ToString()))
     Write-Host "Updated successfully. DefaultCountryCode=$defaultCountryCode"
 }
 catch {
