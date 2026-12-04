@@ -305,8 +305,11 @@ function Get-ExceptionText($ErrorRecord) {
 
 function New-FileIfMissing {
     # Creates $Path holding exactly $Bytes. An existing file is left alone. Returns 'Created',
-    # 'Exists', or 'Declined' (at a -Confirm prompt, or under -WhatIf). A file left partly written
-    # by a failure is removed, so a re-run tries again.
+    # 'Exists', or 'Declined' (at a -Confirm prompt, or under -WhatIf).
+    # The content is written to a hidden .tmp file in the same folder, flushed to disk, then moved
+    # to $Path. So $Path never exists empty or part-written, even if the process is killed: a
+    # re-run would otherwise take such a file as complete. A killed run can leave only the .tmp
+    # file, which Campaign Manager ignores (it is not .xml or .txt).
     param(
         [Parameter(Mandatory = $true)]
         [string]$Path,
@@ -324,21 +327,22 @@ function New-FileIfMissing {
         return 'Declined'
     }
 
-    $created = $false
+    $temp = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Path), ".$([System.IO.Path]::GetFileName($Path)).$([guid]::NewGuid().ToString('N')).tmp")
     try {
-        # CreateNew never overwrites: it fails if the file appeared since the check above.
-        $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        $created = $true
+        $stream = New-Object System.IO.FileStream($temp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         try {
             $stream.Write($Bytes, 0, $Bytes.Length)
+            $stream.Flush($true)
         }
         finally {
             $stream.Dispose()
         }
+        # File.Move never overwrites: it fails if $Path appeared since the check above.
+        [System.IO.File]::Move($temp, $Path)
     }
     catch {
         $reason = Get-ExceptionText $_
-        if ($created) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+        if ([System.IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
         throw "Could not create ${Path}: $reason"
     }
 

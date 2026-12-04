@@ -317,6 +317,30 @@ $previews = @($r.Output | Where-Object { $_ -like 'What if:*' })
 Check 'WhatIf previews all three steps' ($r.ExitCode -eq 0 -and $previews.Count -eq 3) "previews: $($previews.Count): $($r.Output -join ' | ')"
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
 
+# 25. Where a killed run would stop, the final file does not exist yet. A breakpoint action on the
+#     assignment of the write stream (the file is open, nothing written) records what is on disk.
+$site = New-Site $typicalAfter
+$global:openSeen = New-Object System.Collections.ArrayList
+$global:watchSite = $site
+$breakpoint = Set-PSBreakpoint -Script $scriptPath -Variable stream -Mode Write -Action {
+    [void]$global:openSeen.Add([PSCustomObject]@{ Xml = [System.IO.File]::Exists($global:watchSite.Xml); Txt = [System.IO.File]::Exists($global:watchSite.Txt) })
+}
+try { $err = Invoke-Runbook $site }
+finally { Remove-PSBreakpoint -Breakpoint $breakpoint }
+Check 'While a property file is being written, its final name does not exist yet' ($null -eq $err -and $global:openSeen.Count -eq 2 -and -not $global:openSeen[0].Xml -and -not $global:openSeen[1].Txt) "error: $err; seen: $(($global:openSeen | ForEach-Object { "xml=$($_.Xml) txt=$($_.Txt)" }) -join '; ')"
+$others = @(Get-ChildItem -LiteralPath $site.Props, $site.Optional -Force | ForEach-Object Name)
+Check 'After the write, only the final files are left' (($others -join '|') -eq 'TalkdeskBranded.xml|TalkdeskBranded.txt') "$($others -join ', ')"
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 26. A run killed while writing leaves only a .tmp file. A re-run creates both files in full.
+$site = New-Site $typicalAfter
+$leftover = Join-Path $site.Props '.TalkdeskBranded.xml.0123456789abcdef0123456789abcdef.tmp'
+[System.IO.File]::WriteAllBytes($leftover, [byte[]]@())
+$err = Invoke-Runbook $site
+Check 'Re-run after a killed write: XML created in full' ($null -eq $err -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Xml)) $xmlBytes)) "$err"
+Check 'Re-run after a killed write: TXT created' (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Txt)) (ConvertTo-Bytes @('TalkdeskBranded')))
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }
