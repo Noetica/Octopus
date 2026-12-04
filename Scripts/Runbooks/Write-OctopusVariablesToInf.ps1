@@ -63,7 +63,8 @@ function Write-InfFileSafely {
     #      write the new content into it.
     #   3. Swap it in with File.Replace, keeping the old INF as a backup file. Retry while the INF
     #      and the staging file are both intact, for example when a virus scanner holds one open.
-    #      After each wait, stop if another process changed the INF, rather than undo its change.
+    #      After each wait, replace again only once the INF reads back unchanged: stop if another
+    #      process changed it, rather than undo that change, and never replace an INF unread.
     #   4. On success, delete the backup; it holds the old INF, which may include passwords.
     #   5. On failure, decide from the disk: report the INF unchanged only if it still holds its
     #      original bytes; restore it from the backup if Windows left it missing; otherwise keep
@@ -194,6 +195,32 @@ namespace Noetica.Def323 {
     # 3. Replace, keeping a backup. Retry only while nothing has moved.
     $failure = $null
     for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if ($attempt -gt 1) {
+            # Another process may have written the INF during the wait, and replacing it would undo
+            # that change. So replace again only after the INF reads back with its original bytes.
+            # An INF that cannot be read (held open) is not replaced: the next attempt checks again.
+            Start-Sleep -Milliseconds (200 * ($attempt - 1))
+            $current = $null
+            try {
+                $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+                try {
+                    $reader = New-Object System.IO.MemoryStream
+                    $stream.CopyTo($reader)
+                    $current = $reader.ToArray()
+                }
+                finally { $stream.Dispose() }
+            }
+            catch { }
+            if ($null -eq $current) {
+                if ($attempt -lt 5) { continue }
+                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) It could then not be read to confirm that no other process had changed it, so it was not replaced. The INF has none of this run's changes. Run again."
+            }
+            if ([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
+                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) Another process changed the INF while the replace waited to retry, so it was not replaced. The INF keeps that change and has none of this run's. Run again."
+            }
+        }
         try {
             & $ReplaceAction $staging $Path $backup
             $failure = $null
@@ -207,16 +234,6 @@ namespace Noetica.Def323 {
             if (-not $intact -or $cause -isnot [System.IO.IOException] -or $attempt -ge 5) { break }
             # The INF still holds its original bytes, so a backup made by this attempt is a spare copy.
             if ([System.IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
-            Start-Sleep -Milliseconds (200 * $attempt)
-            # Another process may have written the INF during the wait. Replacing it now would undo
-            # that change, so stop if the INF no longer holds its original bytes. An INF that cannot
-            # be read (still held open) is retried as before.
-            $current = $null
-            try { $current = [System.IO.File]::ReadAllBytes($Path) } catch { }
-            if ($null -ne $current -and [Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
-                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
-                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) Another process changed the INF while the replace waited to retry, so it was not replaced. The INF keeps that change and has none of this run's. Run again."
-            }
         }
     }
 

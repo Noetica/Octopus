@@ -191,6 +191,49 @@ if ($null -ne $r.Error -and "$($r.Error)" -like '*changed the INF while the repl
 else { Fail 'A change made while a retry waits stops the retry and is kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
 Remove-TestDir $r.Dir
 
+# 5c. Another process writes the INF during a wait and holds it exclusively through the next check,
+#     then releases it: the replace is not retried while the INF is unreadable, and the change is kept.
+# 5d. The INF stays unreadable through every wait: it is never replaced, and the error says so.
+foreach ($case in @('released', 'held')) {
+    $global:otherWrite = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=changed-and-held', $CRLF)
+    $global:waitPath = $null
+    $global:waits = 0
+    $global:hold = $null
+    $global:releaseAfterWaits = if ($case -eq 'released') { 2 } else { 99 }
+    $breakpoint = Set-PSBreakpoint -Command 'Start-Sleep' -Action {
+        if (-not $global:waitPath) { return }
+        $global:waits++
+        if ($global:waits -eq 1) {
+            [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite)
+            $global:hold = [System.IO.File]::Open($global:waitPath, 'Open', 'ReadWrite', 'None')
+        }
+        elseif ($global:waits -ge $global:releaseAfterWaits -and $null -ne $global:hold) {
+            $global:hold.Dispose(); $global:hold = $null
+        }
+    }
+    try {
+        $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.IO.IOException 'simulated 1176') } -Arrange { param($dir, $path) $global:waitPath = $path }
+    }
+    finally {
+        Remove-PSBreakpoint -Breakpoint $breakpoint
+        if ($null -ne $global:hold) { $global:hold.Dispose(); $global:hold = $null }
+        $global:waitPath = $null
+    }
+    $others = Get-Others $r.Dir
+    $kept = Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite
+    if ($case -eq 'released') {
+        $name = 'A change held locked through a check is never replaced, and is kept once released'
+        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*changed the INF while the replace waited to retry*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
+    }
+    else {
+        $name = 'An INF that stays unreadable after a failed replace is never replaced, and the error says so'
+        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*could then not be read to confirm*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
+    }
+    if ($ok) { Pass $name }
+    else { Fail $name "error: $($r.Error); attempts: $($r.Attempts); waits: $global:waits; change kept: $kept; left: $($others -join ', ')" }
+    Remove-TestDir $r.Dir
+}
+
 # 6. A non-IO failure (access denied) is not retried.
 $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.UnauthorizedAccessException 'simulated access denied') }
 if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -eq 1) { Pass 'Access denied is not retried and is reported unchanged' }
