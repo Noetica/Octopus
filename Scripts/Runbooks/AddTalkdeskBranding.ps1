@@ -446,7 +446,8 @@ $sectionEnd = $lines.Count - 1
 for ($i = 0; $i -lt $lines.Count; $i++) {
     if ($lines[$i].Text -match $headerPattern) {
         if ($sectionStart -lt 0) {
-            if ($matches[1].Trim() -eq $infSection) { $sectionStart = $i }
+            $sectionName = $matches[1].Trim([char[]]" `t")
+            if ([string]::Equals($sectionName, $infSection, [StringComparison]::OrdinalIgnoreCase)) { $sectionStart = $i }
         }
         else {
             $sectionEnd = $i - 1

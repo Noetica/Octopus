@@ -146,8 +146,9 @@ Check 'Existing files: TXT left unchanged' (Test-SameBytes ([System.IO.File]::Re
 Check 'Existing files: INF still updated' (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter)
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
 
-# 5. No [SynthesysSwitch] section: fails and changes nothing. [SynthesysSwitch-SWITCH01] does not count.
-$in = ConvertTo-Bytes @('[System]', $CRLF, 'Server=X', $CRLF, '[SynthesysSwitch-SWITCH01]', $CRLF, 'EndpointAddress=x', $CRLF)
+# 5. Neither a machine suffix nor a Windows-1252 ellipsis (85) belongs to the target section name.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'Server=X', $CRLF, '[SynthesysSwitch-SWITCH01]', $CRLF,
+    'EndpointAddress=x', $CRLF, '[SynthesysSwitch', 0x85, ']', $CRLF)
 $site = New-Site $in
 $err = Invoke-Runbook $site
 Check 'Missing section: fails' ($null -ne $err -and "$err" -like '*Section `[SynthesysSwitch`] was not found*') "$err"
