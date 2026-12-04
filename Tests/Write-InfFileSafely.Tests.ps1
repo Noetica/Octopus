@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Tests for Write-InfFileSafely, the staged INF replace in Write-OctopusVariablesToInf.ps1 and
-    SetDefaultCountryCode.ps1 (DEF-323).
+    Tests for Write-InfFileSafely, the staged INF replace in Write-OctopusVariablesToInf.ps1,
+    SetDefaultCountryCode.ps1 and AddTalkdeskBranding.ps1 (DEF-323).
 
 .DESCRIPTION
-    Both scripts carry an identical copy of the function, so they stay self-contained. This file
+    All three scripts carry an identical copy of the function, so they stay self-contained. This file
     checks the copies match, then loads the function from the writer and tests it. Rare Windows
     replace failures cannot be triggered on demand, so the function takes -ReplaceAction and the
     tests pass a fake that fails in each documented way. One test uses the real File.Replace.
@@ -21,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $writerPath = Join-Path $root 'Scripts\Runbooks\Write-OctopusVariablesToInf.ps1'
 $countryPath = Join-Path $root 'Scripts\Runbooks\SetDefaultCountryCode.ps1'
+$brandingPath = Join-Path $root 'Scripts\Runbooks\AddTalkdeskBranding.ps1'
 . (Join-Path $PSScriptRoot 'InfTestHelpers.ps1')
 
 function Get-FunctionText {
@@ -99,7 +100,7 @@ foreach ($case in @('writer', 'country code')) {
     Remove-TestDir $dir
 }
 
-# 1. Both scripts carry the same function.
+# 1. All three scripts carry the same function.
 $writerText = Get-FunctionText $writerPath 'Write-InfFileSafely'
 $countryText = Get-FunctionText $countryPath 'Write-InfFileSafely'
 if ($null -eq $writerText -or $null -eq $countryText) {
@@ -110,6 +111,9 @@ if ($null -eq $writerText -or $null -eq $countryText) {
 }
 if ($writerText -ceq $countryText) { Pass 'Both scripts carry an identical Write-InfFileSafely' }
 else { Fail 'Both scripts carry an identical Write-InfFileSafely' 'The two copies differ.' }
+$brandingText = Get-FunctionText $brandingPath 'Write-InfFileSafely'
+if ($writerText -ceq $brandingText) { Pass 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' }
+else { Fail 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
 
 . ([scriptblock]::Create($writerText))
 
@@ -166,6 +170,169 @@ if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -
     Pass 'Failure with both files intact is retried 5 times, then reported unchanged'
 }
 else { Fail 'Failure with both files intact is retried 5 times, then reported unchanged' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 5b. Another process writes the INF while a retry waits: the retry is not made and that change is kept.
+#     A breakpoint action on Start-Sleep stands in for the other process, writing during the wait.
+$global:otherWrite = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=changed-meanwhile', $CRLF)
+$global:waitPath = $null
+$breakpoint = Set-PSBreakpoint -Command 'Start-Sleep' -Action { if ($global:waitPath) { [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite) } }
+try {
+    $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.IO.IOException 'simulated 1176') } -Arrange { param($dir, $path) $global:waitPath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:waitPath = $null
+}
+$others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*' -and $r.Attempts -eq 1 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite) -and $others.Count -eq 0) {
+    Pass 'A change made while a retry waits stops the retry and is kept'
+}
+else { Fail 'A change made while a retry waits stops the retry and is kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 5c. Another process writes the INF during a wait and holds it exclusively through the next check,
+#     then releases it: the replace is not retried while the INF is unreadable, and the change is kept.
+# 5d. The INF stays unreadable through every wait: it is never replaced, and the error says so.
+foreach ($case in @('released', 'held')) {
+    $global:otherWrite = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=changed-and-held', $CRLF)
+    $global:waitPath = $null
+    $global:waits = 0
+    $global:hold = $null
+    $global:releaseAfterWaits = if ($case -eq 'released') { 2 } else { 99 }
+    $breakpoint = Set-PSBreakpoint -Command 'Start-Sleep' -Action {
+        if (-not $global:waitPath) { return }
+        $global:waits++
+        if ($global:waits -eq 1) {
+            [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite)
+            $global:hold = [System.IO.File]::Open($global:waitPath, 'Open', 'ReadWrite', 'None')
+        }
+        elseif ($global:waits -ge $global:releaseAfterWaits -and $null -ne $global:hold) {
+            $global:hold.Dispose(); $global:hold = $null
+        }
+    }
+    try {
+        $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.IO.IOException 'simulated 1176') } -Arrange { param($dir, $path) $global:waitPath = $path }
+    }
+    finally {
+        Remove-PSBreakpoint -Breakpoint $breakpoint
+        if ($null -ne $global:hold) { $global:hold.Dispose(); $global:hold = $null }
+        $global:waitPath = $null
+    }
+    $others = Get-Others $r.Dir
+    $kept = Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite
+    if ($case -eq 'released') {
+        $name = 'A change held locked through a check is never replaced, and is kept once released'
+        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
+    }
+    else {
+        $name = 'An INF that stays unreadable after a failed replace is never replaced, and the error says so'
+        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*could not be read to confirm*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
+    }
+    if ($ok) { Pass $name }
+    else { Fail $name "error: $($r.Error); attempts: $($r.Attempts); waits: $global:waits; change kept: $kept; left: $($others -join ', ')" }
+    Remove-TestDir $r.Dir
+}
+
+# 5e. -ExpectedBytes: the INF changed after the caller read it, before this function did. Nothing is
+#     staged or replaced, and the change is kept.
+$dir = New-TestDir
+$path = Join-Path $dir 'synthesys.inf'
+$changedMeanwhile = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=saved-meanwhile', $CRLF)
+[System.IO.File]::WriteAllBytes($path, $changedMeanwhile)
+$script:attempts = 0
+$err = $null
+try { Write-InfFileSafely -Path $path -Bytes $new -ExpectedBytes $old -ReplaceAction { param($s, $d, $b) $script:attempts++; [System.IO.File]::Replace($s, $d, $b) } }
+catch { $err = $_ }
+$others = Get-Others $dir
+if ($null -ne $err -and "$err" -like '*Another process changed the INF*' -and $script:attempts -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($path)) $changedMeanwhile) -and $others.Count -eq 0) {
+    Pass 'A change made before the function reads the INF is caught through -ExpectedBytes and kept'
+}
+else { Fail 'A change made before the function reads the INF is caught through -ExpectedBytes and kept' "error: $err; attempts: $script:attempts; left: $($others -join ', ')" }
+Remove-TestDir $dir
+
+# 5f. The INF changes after the new content is staged, before the first replace attempt. A breakpoint
+#     action on the start of the replace loop stands in for the other process.
+$global:otherWrite = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=saved-before-replace', $CRLF)
+$global:waitPath = $null
+$breakpoint = Set-PSBreakpoint -Variable attempt -Mode Write -Action {
+    if ($global:waitPath) { [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite); $global:waitPath = $null }
+}
+try {
+    $r = Invoke-Safely $realReplace -Arrange { param($dir, $path) $global:waitPath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:waitPath = $null
+}
+$others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*' -and $r.Attempts -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite) -and $others.Count -eq 0) {
+    Pass 'A change made after staging, before the first replace, is caught and kept'
+}
+else { Fail 'A change made after staging, before the first replace, is caught and kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 5g. Another writer swaps a new INF into place (File.Replace on the path) while the final check has
+#     the INF open, before it reads any bytes. A breakpoint action on the check's MemoryStream stands
+#     in for that writer. The newer file must never be overwritten silently: either the swap is
+#     refused while the check reads, or the swap lands and the run stops with the swapped file kept.
+$global:swapPath = $null
+$global:swapOutcome = $null
+$global:swapBytes = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=swapped-in', $CRLF)
+$breakpoint = Set-PSBreakpoint -Variable reader -Mode Write -Action {
+    if (-not $global:swapPath) { return }
+    $source = Join-Path ([System.IO.Path]::GetDirectoryName($global:swapPath)) 'swap-source.inf'
+    [System.IO.File]::WriteAllBytes($source, $global:swapBytes)
+    try { [System.IO.File]::Replace($source, $global:swapPath, [NullString]::Value); $global:swapOutcome = 'swapped' }
+    catch { $global:swapOutcome = 'refused'; Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }
+    $global:swapPath = $null
+}
+try {
+    $r = Invoke-Safely $realReplace -Arrange { param($dir, $path) $global:swapPath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:swapPath = $null
+}
+$final = [System.IO.File]::ReadAllBytes($r.Path)
+$others = Get-Others $r.Dir
+$refusedOk = $global:swapOutcome -eq 'refused' -and $null -eq $r.Error -and (Test-SameBytes $final $new)
+$stoppedOk = $global:swapOutcome -eq 'swapped' -and $null -ne $r.Error -and (Test-SameBytes $final $global:swapBytes)
+if (($refusedOk -or $stoppedOk) -and $others.Count -eq 0) {
+    Pass "A swap of the INF during the final check never overwrites the newer file (swap $global:swapOutcome)"
+}
+else { Fail 'A swap of the INF during the final check never overwrites the newer file' "swap: $global:swapOutcome; error: $($r.Error); INF is ours: $(Test-SameBytes $final $new); INF is swapped: $(Test-SameBytes $final $global:swapBytes); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
+# 5h. Another writer tries to save the INF in place while the final check has it open. If that were
+#     allowed, a save landing after the check had read part of the file would be approved as the
+#     old bytes and then overwritten. The exact interleaving inside the read cannot be timed from
+#     PowerShell, so this checks the rule that prevents it: no process can open the INF for writing
+#     while the check reads it. A breakpoint action on the check's MemoryStream makes the attempt.
+$global:savePath = $null
+$global:saveOutcome = $null
+$breakpoint = Set-PSBreakpoint -Variable reader -Mode Write -Action {
+    if (-not $global:savePath) { return }
+    try {
+        $writer = [System.IO.File]::Open($global:savePath, 'Open', 'Write', 'ReadWrite')
+        try { $writer.Seek(0, 'End') | Out-Null; $writer.WriteByte(59); $writer.Flush() } finally { $writer.Dispose() }
+        $global:saveOutcome = 'written'
+    }
+    catch { $global:saveOutcome = 'refused' }
+    $global:savePath = $null
+}
+try {
+    $r = Invoke-Safely $realReplace -Arrange { param($dir, $path) $global:savePath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:savePath = $null
+}
+$others = Get-Others $r.Dir
+if ($global:saveOutcome -eq 'refused' -and $null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $new) -and $others.Count -eq 0) {
+    Pass 'No process can write the INF in place while the final check reads it'
+}
+else { Fail 'No process can write the INF in place while the final check reads it' "save: $global:saveOutcome; error: $($r.Error); left: $($others -join ', ')" }
 Remove-TestDir $r.Dir
 
 # 6. A non-IO failure (access denied) is not retried.
