@@ -21,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $writerPath = Join-Path $root 'Scripts\Runbooks\Write-OctopusVariablesToInf.ps1'
 $countryPath = Join-Path $root 'Scripts\Runbooks\SetDefaultCountryCode.ps1'
+$brandingPath = Join-Path $root 'Scripts\Runbooks\AddTalkdeskBranding.ps1'
 . (Join-Path $PSScriptRoot 'InfTestHelpers.ps1')
 
 function Get-FunctionText {
@@ -110,6 +111,9 @@ if ($null -eq $writerText -or $null -eq $countryText) {
 }
 if ($writerText -ceq $countryText) { Pass 'Both scripts carry an identical Write-InfFileSafely' }
 else { Fail 'Both scripts carry an identical Write-InfFileSafely' 'The two copies differ.' }
+$brandingText = Get-FunctionText $brandingPath 'Write-InfFileSafely'
+if ($writerText -ceq $brandingText) { Pass 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' }
+else { Fail 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
 
 . ([scriptblock]::Create($writerText))
 
