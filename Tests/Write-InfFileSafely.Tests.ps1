@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Tests for Write-InfFileSafely, the staged INF replace in Write-OctopusVariablesToInf.ps1 and
-    SetDefaultCountryCode.ps1 (DEF-323).
+    Tests for Write-InfFileSafely, the staged INF replace in Write-OctopusVariablesToInf.ps1,
+    SetDefaultCountryCode.ps1 and AddTalkdeskBranding.ps1 (DEF-323).
 
 .DESCRIPTION
-    Both scripts carry an identical copy of the function, so they stay self-contained. This file
+    All three scripts carry an identical copy of the function, so they stay self-contained. This file
     checks the copies match, then loads the function from the writer and tests it. Rare Windows
     replace failures cannot be triggered on demand, so the function takes -ReplaceAction and the
     tests pass a fake that fails in each documented way. One test uses the real File.Replace.
@@ -100,7 +100,7 @@ foreach ($case in @('writer', 'country code')) {
     Remove-TestDir $dir
 }
 
-# 1. Both scripts carry the same function.
+# 1. All three scripts carry the same function.
 $writerText = Get-FunctionText $writerPath 'Write-InfFileSafely'
 $countryText = Get-FunctionText $countryPath 'Write-InfFileSafely'
 if ($null -eq $writerText -or $null -eq $countryText) {

@@ -53,8 +53,9 @@ param(
 
 function Write-InfFileSafely {
     # Replaces the INF at $Path with $Bytes, never writing the INF in place (DEF-323).
-    # Write-OctopusVariablesToInf.ps1 and SetDefaultCountryCode.ps1 carry identical copies of this
-    # function, so each stays self-contained; Tests\Write-InfFileSafely.Tests.ps1 checks they match.
+    # Write-OctopusVariablesToInf.ps1, SetDefaultCountryCode.ps1 and AddTalkdeskBranding.ps1 carry
+    # identical copies of this function, so each stays self-contained;
+    # Tests\Write-InfFileSafely.Tests.ps1 checks they match.
     #
     #   1. Refuse a read-only INF, or one with more than one name (hard link): replacing one name
     #      would leave the others with the old settings.
