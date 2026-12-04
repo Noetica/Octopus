@@ -73,7 +73,7 @@ $added = @(
     'TalkdeskOAUTHClientId=', $CRLF,
     'TalkdeskOAUTHClientSecret=', $CRLF,
     'BrandingAuthenticateUrl=', $CRLF,
-    'BrandingTimeoutMs=10000', $CRLF
+    'BrandingTimeoutMs=1000', $CRLF
 )
 
 $typical = ConvertTo-Bytes @(
@@ -168,7 +168,7 @@ Remove-Item -LiteralPath $site.Dir -Recurse -Force
 $in = ConvertTo-Bytes @('[System]', $LF, 'Name=Caf', $eAcute, $LF, '[SynthesysSwitch]', $LF, 'Note=', 0x85, $LF, 0x85, 'BrandingTimeoutMs=1', $LF, 'MaxRingTime=20')
 $expected = ConvertTo-Bytes @('[System]', $LF, 'Name=Caf', $eAcute, $LF, '[SynthesysSwitch]', $LF, 'Note=', 0x85, $LF, 0x85, 'BrandingTimeoutMs=1', $LF, 'MaxRingTime=20', $LF,
     'TalkdeskOAUTHUrl=', $LF, 'TalkdeskOAUTHScope=cas-call:authenticate', $LF, 'TalkdeskOAUTHClientId=', $LF,
-    'TalkdeskOAUTHClientSecret=', $LF, 'BrandingAuthenticateUrl=', $LF, 'BrandingTimeoutMs=10000', $LF)
+    'TalkdeskOAUTHClientSecret=', $LF, 'BrandingAuthenticateUrl=', $LF, 'BrandingTimeoutMs=1000', $LF)
 $site = New-Site $in
 $err = Invoke-Runbook $site
 Assert-Bytes 'ANSI bytes and LF kept; last line gains an ending; 85 does not count as whitespace' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $err })
@@ -184,7 +184,7 @@ Remove-Item -LiteralPath $site.Dir -Recurse -Force
 # 9. UTF-16 LE with BOM stays UTF-16 LE.
 $utf16 = New-Object System.Text.UnicodeEncoding($false, $true)
 $in = [byte[]]($utf16.GetPreamble() + $utf16.GetBytes("[SynthesysSwitch]`r`nName=Caf$([char]0xE9)`r`n"))
-$addedText = "TalkdeskOAUTHUrl=`r`nTalkdeskOAUTHScope=cas-call:authenticate`r`nTalkdeskOAUTHClientId=`r`nTalkdeskOAUTHClientSecret=`r`nBrandingAuthenticateUrl=`r`nBrandingTimeoutMs=10000`r`n"
+$addedText = "TalkdeskOAUTHUrl=`r`nTalkdeskOAUTHScope=cas-call:authenticate`r`nTalkdeskOAUTHClientId=`r`nTalkdeskOAUTHClientSecret=`r`nBrandingAuthenticateUrl=`r`nBrandingTimeoutMs=1000`r`n"
 $expected = [byte[]]($utf16.GetPreamble() + $utf16.GetBytes("[SynthesysSwitch]`r`nName=Caf$([char]0xE9)`r`n$addedText"))
 $site = New-Site $in
 $err = Invoke-Runbook $site
@@ -219,6 +219,72 @@ $inserted[-1] = $CRLF
 $site = New-Site (ConvertTo-Bytes ($before + $after))
 $err = Invoke-Runbook $site
 Assert-Bytes 'Mixed endings: insertion preserves the LF blank line' (ConvertTo-Bytes ($before + $inserted + $after)) ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $err })
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 14. A header with text after the ] is still a header: the next one ends the section, and the
+#     target section is found with its own trailing comment.
+$in = ConvertTo-Bytes @('[SynthesysSwitch] ; main', $CRLF, 'MaxRingTime=20', $CRLF, $CRLF, '[SynthesysSwitch-SWITCH01] ; site A', $CRLF, 'EndpointAddress=x', $CRLF)
+$expected = ConvertTo-Bytes (@('[SynthesysSwitch] ; main', $CRLF, 'MaxRingTime=20', $CRLF) + $added + @($CRLF, '[SynthesysSwitch-SWITCH01] ; site A', $CRLF, 'EndpointAddress=x', $CRLF))
+$site = New-Site $in
+$err = Invoke-Runbook $site
+Assert-Bytes 'Headers with trailing comments: keys go into [SynthesysSwitch], not the next section' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $err })
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 15. A comment directly above the next header stays with that header. A comment followed by a
+#     blank line stays in this section, and the keys go after it.
+$in = ConvertTo-Bytes @('[SynthesysSwitch]', $CRLF, 'A=1', $CRLF, ';Old=1', $CRLF, $CRLF, '; Switch 1 settings', $CRLF, '; more', $CRLF, '[SynthesysSwitch-SWITCH01]', $CRLF)
+$expected = ConvertTo-Bytes (@('[SynthesysSwitch]', $CRLF, 'A=1', $CRLF, ';Old=1', $CRLF) + $added + @($CRLF, '; Switch 1 settings', $CRLF, '; more', $CRLF, '[SynthesysSwitch-SWITCH01]', $CRLF))
+$site = New-Site $in
+$err = Invoke-Runbook $site
+Assert-Bytes 'Comments labelling the next header stay above it' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $err })
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 16. A read-only INF: fails before either property file is created.
+$site = New-Site $typical
+(Get-Item -LiteralPath $site.Inf).IsReadOnly = $true
+$err = Invoke-Runbook $site
+Check 'Read-only INF: fails' ($null -ne $err -and "$err" -like '*read-only*') "$err"
+Check 'Read-only INF: INF unchanged, no XML or TXT created' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt))
+(Get-Item -LiteralPath $site.Inf).IsReadOnly = $false
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 17. A property file that cannot be created after the INF write: the error says the INF was updated.
+$site = New-Site $typical
+New-Item -ItemType Directory -Path $site.Xml | Out-Null
+$err = Invoke-Runbook $site
+Check 'XML blocked after the INF write: fails and says the INF was updated' ($null -ne $err -and "$err" -like '*already added to `[SynthesysSwitch`]*Run the runbook again*') "$err"
+Check 'XML blocked after the INF write: INF updated, TXT not created' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and -not (Test-Path -LiteralPath $site.Txt))
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 18. An explicit -InfPath with [ and ] is taken literally.
+$site = New-Site $typical
+$bracketDir = Join-Path $site.Dir '[Prod]'
+[void][System.IO.Directory]::CreateDirectory($bracketDir)
+$bracketInf = Join-Path $bracketDir 'synthesys.inf'
+[System.IO.File]::Move($site.Inf, $bracketInf)
+$site.Inf = $bracketInf
+$err = Invoke-Runbook $site
+Check 'Brackets in -InfPath: INF found and updated' ($null -eq $err -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($bracketInf)) $typicalAfter)) "$err"
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 19. UTF-16 LE with no BOM: refused, nothing written.
+$in = (New-Object System.Text.UnicodeEncoding($false, $false)).GetBytes("[SynthesysSwitch]`r`nA=1`r`n")
+$site = New-Site $in
+$err = Invoke-Runbook $site
+Check 'BOM-less UTF-16: fails' ($null -ne $err -and "$err" -like '*NUL bytes*') "$err"
+Check 'BOM-less UTF-16: INF unchanged, no XML or TXT created' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt))
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 20. Another step writes the INF after the runbook read it: the runbook stops and keeps that change.
+#     A breakpoint action on the assignment of the new content stands in for the other step.
+$site = New-Site $typical
+$changed = ConvertTo-Bytes @('[SynthesysSwitch]', $CRLF, 'TalkdeskOAUTHClientSecret=!saved', $CRLF)
+$infForAction = $site.Inf
+$breakpoint = Set-PSBreakpoint -Script $scriptPath -Variable outputBytes -Mode Write -Action { [System.IO.File]::WriteAllBytes($infForAction, $changed) }
+try { $err = Invoke-Runbook $site }
+finally { Remove-PSBreakpoint -Breakpoint $breakpoint }
+Check 'Concurrent change: fails' ($null -ne $err -and "$err" -like '*changed on disk*') "$err"
+Check 'Concurrent change: the other change is kept, no XML or TXT created' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $changed) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt))
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
 
 Write-Host ""

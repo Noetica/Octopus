@@ -5,31 +5,40 @@
 .DESCRIPTION
     Three steps. Each one is safe to run again: it adds only what is missing.
 
-      1. Creates Properties\TalkdeskBranded.xml, the property definition (UTF-8 with BOM, CRLF,
-         as the other property files are). An existing file is left alone.
-      2. Creates OptionalProperties\TalkdeskBranded.txt holding the property name. An existing
-         file is left alone.
-      3. Adds these keys to the [SynthesysSwitch] section of synthesys.inf:
+      1. Adds these keys to the [SynthesysSwitch] section of synthesys.inf:
              TalkdeskOAUTHUrl=
              TalkdeskOAUTHScope=cas-call:authenticate
              TalkdeskOAUTHClientId=
              TalkdeskOAUTHClientSecret=
              BrandingAuthenticateUrl=
-             BrandingTimeoutMs=10000
+             BrandingTimeoutMs=1000
          A key that is already there keeps its value, so a secret filled in by hand survives a
          re-run. A commented-out key (;Key=) does not count as there. New keys go after the
-         section's last non-blank line. If no key is missing, the INF is not written.
+         section's last non-blank line, and before any comment lines directly above the next
+         section's header. If no key is missing, the INF is not written.
+         1000 ms is the ENG-617 Call Trust baseline and NVP's own default; tune it per tenant.
+      2. Creates Properties\TalkdeskBranded.xml, the property definition (UTF-8 with BOM, CRLF,
+         as the other property files are). An existing file is left alone.
+      3. Creates OptionalProperties\TalkdeskBranded.txt holding the property name. An existing
+         file is left alone. Campaign Manager offers the property once this file is there.
+
+    The INF is written first. If the INF write is refused (read-only, hard link, failed replace),
+    no property file is created, so Campaign Manager never offers the property without its
+    settings. If a property file then fails, the error says the INF was already updated.
 
     The INF is changed the same way as Write-OctopusVariablesToInf.ps1 changes it (DEF-323):
     every other line keeps its exact bytes and its own line ending, a byte order mark is kept,
     and the file is replaced through a staged copy (Write-InfFileSafely), never written in place.
 
     Before anything is written, the script checks that both folders exist and that the INF has a
-    [SynthesysSwitch] section. If a check fails it stops and changes nothing.
+    [SynthesysSwitch] section. If a check fails it stops and changes nothing. It also stops, and
+    writes nothing, when the INF looks like UTF-16 or UTF-32 without a byte order mark (it holds
+    NUL bytes), or when the INF changed on disk between being read and being replaced.
 
 .PARAMETER InfPath
-    The INF to update. Defaults to the Octopus variable Noetica.Inf, or
-    C:\Synthesys\Etc\synthesys.inf when that is not set. It must match exactly one file.
+    The INF to update, taken literally, so [ and ] in the path are not wildcards. Defaults to the
+    Octopus variable Noetica.Inf, which may be a wildcard matching exactly one file, as in
+    SetDefaultCountryCode.ps1; or to C:\Synthesys\Etc\synthesys.inf when that is not set.
 
 .PARAMETER PropertiesPath
     The folder for TalkdeskBranded.xml. Defaults to C:\Synthesys\Etc\Properties.
@@ -320,7 +329,7 @@ $infSettings = @(
     @{ Key = 'TalkdeskOAUTHClientId';     Value = '' }
     @{ Key = 'TalkdeskOAUTHClientSecret'; Value = '' }
     @{ Key = 'BrandingAuthenticateUrl';   Value = '' }
-    @{ Key = 'BrandingTimeoutMs';         Value = '10000' }
+    @{ Key = 'BrandingTimeoutMs';         Value = '1000' }
 )
 
 # The property definition. Line endings are set to CRLF below, whatever this script file uses.
@@ -363,9 +372,12 @@ $txtBytes = [System.Text.Encoding]::ASCII.GetBytes($propertyName)
 
 # --- Check everything before changing anything --------------------------------------------------
 
+# An explicit or default path is literal. Only Noetica.Inf may be a wildcard.
+$infPathIsWildcard = $false
 if ([string]::IsNullOrWhiteSpace($InfPath)) {
     if ($null -ne $OctopusParameters -and -not [string]::IsNullOrWhiteSpace($OctopusParameters['Noetica.Inf'])) {
         $InfPath = $OctopusParameters['Noetica.Inf']
+        $infPathIsWildcard = $true
     }
     else {
         $InfPath = 'C:\Synthesys\Etc\synthesys.inf'
@@ -379,7 +391,12 @@ foreach ($folder in @($PropertiesPath, $OptionalPropertiesPath)) {
 }
 
 # Noetica.Inf may be a wildcard, as in SetDefaultCountryCode.ps1, but must match exactly one file.
-$resolvedInf = @(Resolve-Path -Path $InfPath -ErrorAction SilentlyContinue | Where-Object { $_.Provider.Name -eq 'FileSystem' })
+if ($infPathIsWildcard) {
+    $resolvedInf = @(Resolve-Path -Path $InfPath -ErrorAction SilentlyContinue | Where-Object { $_.Provider.Name -eq 'FileSystem' })
+}
+else {
+    $resolvedInf = @(Resolve-Path -LiteralPath $InfPath -ErrorAction SilentlyContinue | Where-Object { $_.Provider.Name -eq 'FileSystem' })
+}
 if ($resolvedInf.Count -ne 1) {
     throw "INF path '$InfPath' matches $($resolvedInf.Count) files. It must match exactly one. Nothing was changed."
 }
@@ -416,6 +433,11 @@ elseif ($codePage) {
     $carrier = [System.Text.Encoding]::GetEncoding($codePage, [System.Text.EncoderFallback]::ExceptionFallback, [System.Text.DecoderFallback]::ExceptionFallback)
     $preamble = $carrier.GetPreamble()
 }
+# Single-byte and UTF-8 INF text never holds a NUL byte. One means UTF-16 or UTF-32 without a
+# BOM, which would be read as Latin-1 and have single-byte lines spliced into it.
+if ((-not $codePage -or $codePage -eq 65001) -and [System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
+    throw "INF file ${infFile} holds NUL bytes: it looks like UTF-16 or UTF-32 without a byte order mark. Nothing was changed."
+}
 try {
     $body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
 }
@@ -440,7 +462,9 @@ $newLine = if ($firstEnding.Success) { $firstEnding.Value } else { "`r`n" }
 
 # Patterns use [ \t], not \s: in the Latin-1 text \s would also match bytes 85 and A0, which are
 # other characters in Windows-1252. Everything matched here is ASCII, so this is exact.
-$headerPattern = '^[ \t]*\[(.*)\][ \t]*$'
+# A header is the name up to the first ]. Text after it, such as "; site A", does not stop the
+# line being a header, as in SetDefaultCountryCode.ps1.
+$headerPattern = '^[ \t]*\[([^\]]*)\]'
 $sectionStart = -1
 $sectionEnd = $lines.Count - 1
 for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -469,51 +493,76 @@ $missing = @(foreach ($setting in $infSettings) {
     else { $setting }
 })
 
-# --- 1. Property definition ----------------------------------------------------------------------
+# --- 1. INF settings -----------------------------------------------------------------------------
+# Written first, so a refused INF write leaves no property file behind.
 
-[void](New-FileIfMissing -Path (Join-Path $PropertiesPath "$propertyName.xml") -Bytes $xmlBytes)
-
-# --- 2. Optional property ------------------------------------------------------------------------
-
-[void](New-FileIfMissing -Path (Join-Path $OptionalPropertiesPath "$propertyName.txt") -Bytes $txtBytes)
-
-# --- 3. INF settings -----------------------------------------------------------------------------
-
+$infUpdated = $false
 if ($missing.Count -eq 0) {
     Write-Host "All $($infSettings.Count) settings are already in [$infSection] of $infFile. The INF was not written."
-    return
+}
+else {
+    # Comment lines directly above the next section's header label that header, so new keys go
+    # before them. A comment with a blank line after it stays part of this section.
+    $lastLine = $sectionEnd
+    if ($sectionEnd -lt $lines.Count - 1) {
+        while ($lastLine -gt $sectionStart -and $lines[$lastLine].Text -match '^[ \t]*;') { $lastLine-- }
+    }
+    # Add after the last non-blank line, so a blank line before the next header stays put.
+    $insertAt = $sectionStart + 1
+    for ($i = $lastLine; $i -gt $sectionStart; $i--) {
+        if ($lines[$i].Text -notmatch '^[ \t]*$') { $insertAt = $i + 1; break }
+    }
+    # The line before the new ones gains a line ending if it had none (the end of the file).
+    if ($lines[$insertAt - 1].Ending -eq '') { $lines[$insertAt - 1].Ending = $newLine }
+    $lastInsertedEnding = $newLine
+    if ($newLine -eq "`r" -and $insertAt -lt $lines.Count -and
+        $lines[$insertAt].Text -eq '' -and $lines[$insertAt].Ending -eq "`n") {
+        # Keep the existing LF blank line from merging with the inserted CR.
+        $lastInsertedEnding = "`r`n"
+    }
+    foreach ($setting in $missing) {
+        $lines.Insert($insertAt, [PSCustomObject]@{ Text = "$($setting.Key)=$($setting.Value)"; Ending = $newLine })
+        $insertAt++
+    }
+    $lines[$insertAt - 1].Ending = $lastInsertedEnding
+
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($line in $lines) {
+        [void]$builder.Append($line.Text).Append($line.Ending)
+    }
+    $outputBytes = [byte[]]($preamble + $carrier.GetBytes($builder.ToString()))
+
+    $keyList = ($missing | ForEach-Object { $_.Key }) -join ', '
+    if ($PSCmdlet.ShouldProcess($infFile, "Add to [$infSection]: $keyList")) {
+        # The new content is built from the first read. If another step wrote the INF since then,
+        # for example while a -Confirm prompt was open, replacing it would undo that change. Read
+        # it again just before the replace and stop if it differs, so a re-run starts afresh.
+        try {
+            $currentBytes = [System.IO.File]::ReadAllBytes($infFile)
+        }
+        catch {
+            throw "Could not read INF file ${infFile} again before writing: $(Get-ExceptionText $_) Nothing was changed."
+        }
+        if ([Convert]::ToBase64String($currentBytes) -cne [Convert]::ToBase64String($fileBytes)) {
+            throw "INF file ${infFile} changed on disk while this runbook was running. Nothing was changed. Run it again."
+        }
+
+        # Never write the live INF in place: a write that failed partway would truncate it.
+        # Write-InfFileSafely stages the content next to it and swaps it in, or stops with an error
+        # that says whether the INF is unchanged (DEF-323).
+        Write-InfFileSafely -Path $infFile -Bytes $outputBytes
+        $infUpdated = $true
+        Write-Host "Added to [$infSection] of ${infFile}: $keyList"
+    }
 }
 
-# Add after the section's last non-blank line, so a blank line before the next header stays put.
-$insertAt = $sectionStart + 1
-for ($i = $sectionEnd; $i -gt $sectionStart; $i--) {
-    if ($lines[$i].Text -notmatch '^[ \t]*$') { $insertAt = $i + 1; break }
-}
-# The line before the new ones gains a line ending if it had none (the end of the file).
-if ($lines[$insertAt - 1].Ending -eq '') { $lines[$insertAt - 1].Ending = $newLine }
-$lastInsertedEnding = $newLine
-if ($newLine -eq "`r" -and $insertAt -lt $lines.Count -and
-    $lines[$insertAt].Text -eq '' -and $lines[$insertAt].Ending -eq "`n") {
-    # Keep the existing LF blank line from merging with the inserted CR.
-    $lastInsertedEnding = "`r`n"
-}
-foreach ($setting in $missing) {
-    $lines.Insert($insertAt, [PSCustomObject]@{ Text = "$($setting.Key)=$($setting.Value)"; Ending = $newLine })
-    $insertAt++
-}
-$lines[$insertAt - 1].Ending = $lastInsertedEnding
+# --- 2. Property definition, 3. optional property ------------------------------------------------
 
-$builder = New-Object System.Text.StringBuilder
-foreach ($line in $lines) {
-    [void]$builder.Append($line.Text).Append($line.Ending)
+try {
+    [void](New-FileIfMissing -Path (Join-Path $PropertiesPath "$propertyName.xml") -Bytes $xmlBytes)
+    [void](New-FileIfMissing -Path (Join-Path $OptionalPropertiesPath "$propertyName.txt") -Bytes $txtBytes)
 }
-$outputBytes = [byte[]]($preamble + $carrier.GetBytes($builder.ToString()))
-
-$keyList = ($missing | ForEach-Object { $_.Key }) -join ', '
-if ($PSCmdlet.ShouldProcess($infFile, "Add to [$infSection]: $keyList")) {
-    # Never write the live INF in place: a write that failed partway would truncate it.
-    # Write-InfFileSafely stages the content next to it and swaps it in, or stops with an error
-    # that says whether the INF is unchanged (DEF-323).
-    Write-InfFileSafely -Path $infFile -Bytes $outputBytes
-    Write-Host "Added to [$infSection] of ${infFile}: $keyList"
+catch {
+    $infState = if ($infUpdated) { "The settings were already added to [$infSection] of $infFile." } else { "This run did not change the INF." }
+    throw "$(Get-ExceptionText $_) $infState Run the runbook again to finish: it adds only what is missing."
 }
