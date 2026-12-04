@@ -304,6 +304,37 @@ if (($refusedOk -or $stoppedOk) -and $others.Count -eq 0) {
 else { Fail 'A swap of the INF during the final check never overwrites the newer file' "swap: $global:swapOutcome; error: $($r.Error); INF is ours: $(Test-SameBytes $final $new); INF is swapped: $(Test-SameBytes $final $global:swapBytes); left: $($others -join ', ')" }
 Remove-TestDir $r.Dir
 
+# 5h. Another writer tries to save the INF in place while the final check has it open. If that were
+#     allowed, a save landing after the check had read part of the file would be approved as the
+#     old bytes and then overwritten. The exact interleaving inside the read cannot be timed from
+#     PowerShell, so this checks the rule that prevents it: no process can open the INF for writing
+#     while the check reads it. A breakpoint action on the check's MemoryStream makes the attempt.
+$global:savePath = $null
+$global:saveOutcome = $null
+$breakpoint = Set-PSBreakpoint -Variable reader -Mode Write -Action {
+    if (-not $global:savePath) { return }
+    try {
+        $writer = [System.IO.File]::Open($global:savePath, 'Open', 'Write', 'ReadWrite')
+        try { $writer.Seek(0, 'End') | Out-Null; $writer.WriteByte(59); $writer.Flush() } finally { $writer.Dispose() }
+        $global:saveOutcome = 'written'
+    }
+    catch { $global:saveOutcome = 'refused' }
+    $global:savePath = $null
+}
+try {
+    $r = Invoke-Safely $realReplace -Arrange { param($dir, $path) $global:savePath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:savePath = $null
+}
+$others = Get-Others $r.Dir
+if ($global:saveOutcome -eq 'refused' -and $null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $new) -and $others.Count -eq 0) {
+    Pass 'No process can write the INF in place while the final check reads it'
+}
+else { Fail 'No process can write the INF in place while the final check reads it' "save: $global:saveOutcome; error: $($r.Error); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
 # 6. A non-IO failure (access denied) is not retried.
 $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.UnauthorizedAccessException 'simulated access denied') }
 if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -eq 1) { Pass 'Access denied is not retried and is reported unchanged' }

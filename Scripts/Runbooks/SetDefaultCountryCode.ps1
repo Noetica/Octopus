@@ -164,13 +164,14 @@ namespace Noetica.Def323 {
         # content was built from. Another process may have written it since, and replacing it would
         # undo that change. An INF that cannot be read (held open) is not replaced: the next attempt
         # checks again. Only the moment between this check and the replace is unguarded.
-        # The read shares Read and Write, so a virus scanner or editor holding the INF open does not
-        # block it, but not Delete: while it reads, no other process can rename, replace or delete
-        # the INF, so the bytes checked are the bytes at $Path, not a file swapped out mid-read.
+        # The read shares only Read: while it reads, no other process can write, rename, replace or
+        # delete the INF, so the bytes checked are the bytes at $Path, whole, not a file swapped out
+        # or partly rewritten mid-read. A virus scanner that only reads the INF does not block it. A
+        # process that holds the INF open for writing does: the next attempt checks again.
         $earlier = if ($null -ne $failure) { "$(Get-ExceptionMessage $failure) " } else { '' }
         $current = $null
         try {
-            $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
             try {
                 $reader = New-Object System.IO.MemoryStream
                 $stream.CopyTo($reader)
