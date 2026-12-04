@@ -25,6 +25,7 @@
     The INF is written first. If the INF write is refused (read-only, hard link, failed replace),
     no property file is created, so Campaign Manager never offers the property without its
     settings. If a property file then fails, the error says the INF was already updated.
+    Under -Confirm, declining a step stops the steps after it, for the same reason.
 
     The INF is changed the same way as Write-OctopusVariablesToInf.ps1 changes it (DEF-323):
     every other line keeps its exact bytes and its own line ending, a byte order mark is kept,
@@ -81,6 +82,7 @@ function Write-InfFileSafely {
     #      write the new content into it.
     #   3. Swap it in with File.Replace, keeping the old INF as a backup file. Retry while the INF
     #      and the staging file are both intact, for example when a virus scanner holds one open.
+    #      After each wait, stop if another process changed the INF, rather than undo its change.
     #   4. On success, delete the backup; it holds the old INF, which may include passwords.
     #   5. On failure, decide from the disk: report the INF unchanged only if it still holds its
     #      original bytes; restore it from the backup if Windows left it missing; otherwise keep
@@ -225,6 +227,15 @@ namespace Noetica.Def323 {
             # The INF still holds its original bytes, so a backup made by this attempt is a spare copy.
             if ([System.IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
             Start-Sleep -Milliseconds (200 * $attempt)
+            # Another process may have written the INF during the wait. Replacing it now would undo
+            # that change, so stop if the INF no longer holds its original bytes. An INF that cannot
+            # be read (still held open) is retried as before.
+            $current = $null
+            try { $current = [System.IO.File]::ReadAllBytes($Path) } catch { }
+            if ($null -ne $current -and [Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
+                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) Another process changed the INF while the replace waited to retry, so it was not replaced. The INF keeps that change and has none of this run's. Run again."
+            }
         }
     }
 
@@ -276,8 +287,9 @@ function Get-ExceptionText($ErrorRecord) {
 }
 
 function New-FileIfMissing {
-    # Creates $Path holding exactly $Bytes. An existing file is left alone. Returns $true if it
-    # created the file. A file left partly written by a failure is removed, so a re-run tries again.
+    # Creates $Path holding exactly $Bytes. An existing file is left alone. Returns 'Created',
+    # 'Exists', or 'Declined' (at a -Confirm prompt, or under -WhatIf). A file left partly written
+    # by a failure is removed, so a re-run tries again.
     param(
         [Parameter(Mandatory = $true)]
         [string]$Path,
@@ -289,10 +301,10 @@ function New-FileIfMissing {
     $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     if ([System.IO.File]::Exists($Path)) {
         Write-Host "Already exists, left unchanged: $Path"
-        return $false
+        return 'Exists'
     }
     if (-not $PSCmdlet.ShouldProcess($Path, 'Create file')) {
-        return $false
+        return 'Declined'
     }
 
     $created = $false
@@ -314,7 +326,7 @@ function New-FileIfMissing {
     }
 
     Write-Host "Created: $Path"
-    return $true
+    return 'Created'
 }
 
 # --- What to write -----------------------------------------------------------------------------
@@ -554,12 +566,22 @@ else {
         $infUpdated = $true
         Write-Host "Added to [$infSection] of ${infFile}: $keyList"
     }
+    elseif (-not $WhatIfPreference) {
+        # Declined at a -Confirm prompt. Each step needs the one before it, so stop here rather
+        # than offer the property without its settings. -WhatIf still previews every step.
+        Write-Host "The INF update was declined. Stopped before creating the property files."
+        return
+    }
 }
 
 # --- 2. Property definition, 3. optional property ------------------------------------------------
 
 try {
-    [void](New-FileIfMissing -Path (Join-Path $PropertiesPath "$propertyName.xml") -Bytes $xmlBytes)
+    $xmlResult = New-FileIfMissing -Path (Join-Path $PropertiesPath "$propertyName.xml") -Bytes $xmlBytes
+    if ($xmlResult -eq 'Declined' -and -not $WhatIfPreference) {
+        Write-Host "Creating the property definition was declined. Stopped before creating $propertyName.txt."
+        return
+    }
     [void](New-FileIfMissing -Path (Join-Path $OptionalPropertiesPath "$propertyName.txt") -Bytes $txtBytes)
 }
 catch {

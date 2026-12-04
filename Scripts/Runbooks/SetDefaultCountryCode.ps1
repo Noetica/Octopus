@@ -12,6 +12,7 @@ function Write-InfFileSafely {
     #      write the new content into it.
     #   3. Swap it in with File.Replace, keeping the old INF as a backup file. Retry while the INF
     #      and the staging file are both intact, for example when a virus scanner holds one open.
+    #      After each wait, stop if another process changed the INF, rather than undo its change.
     #   4. On success, delete the backup; it holds the old INF, which may include passwords.
     #   5. On failure, decide from the disk: report the INF unchanged only if it still holds its
     #      original bytes; restore it from the backup if Windows left it missing; otherwise keep
@@ -156,6 +157,15 @@ namespace Noetica.Def323 {
             # The INF still holds its original bytes, so a backup made by this attempt is a spare copy.
             if ([System.IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
             Start-Sleep -Milliseconds (200 * $attempt)
+            # Another process may have written the INF during the wait. Replacing it now would undo
+            # that change, so stop if the INF no longer holds its original bytes. An INF that cannot
+            # be read (still held open) is retried as before.
+            $current = $null
+            try { $current = [System.IO.File]::ReadAllBytes($Path) } catch { }
+            if ($null -ne $current -and [Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
+                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) Another process changed the INF while the replace waited to retry, so it was not replaced. The INF keeps that change and has none of this run's. Run again."
+            }
         }
     }
 

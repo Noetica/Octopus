@@ -287,6 +287,36 @@ Check 'Concurrent change: fails' ($null -ne $err -and "$err" -like '*changed on 
 Check 'Concurrent change: the other change is kept, no XML or TXT created' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $changed) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt))
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
 
+# 21-24. -Confirm and -WhatIf, run in a child PowerShell of this edition. The child reads its prompt
+#        answers from redirected input, one line per prompt, in step order: INF, XML, TXT.
+function Invoke-Child {
+    param($Site, [string[]]$Answers, [string]$Switch)
+    $exe = (Get-Process -Id $PID).Path
+    $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -PropertiesPath $Site.Props -OptionalPropertiesPath $Site.Optional $Switch 2>&1
+    return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = @($output | ForEach-Object { "$_" }) }
+}
+
+$site = New-Site $typical
+$r = Invoke-Child $site @('N', 'Y', 'Y') '-Confirm'
+Check 'Confirm, INF declined: no XML or TXT created, INF unchanged' ($r.ExitCode -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt)) "exit $($r.ExitCode): $($r.Output -join ' | ')"
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+$site = New-Site $typicalAfter
+$r = Invoke-Child $site @('N', 'Y') '-Confirm'
+Check 'Confirm, INF complete and XML declined: no TXT created' ($r.ExitCode -eq 0 -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt)) "exit $($r.ExitCode): $($r.Output -join ' | ')"
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+$site = New-Site $typical
+$r = Invoke-Child $site @('Y', 'Y', 'Y') '-Confirm'
+Check 'Confirm, all accepted: INF, XML and TXT all written' ($r.ExitCode -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and (Test-Path -LiteralPath $site.Xml) -and (Test-Path -LiteralPath $site.Txt)) "exit $($r.ExitCode): $($r.Output -join ' | ')"
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+$site = New-Site $typical
+$r = Invoke-Child $site @() '-WhatIf'
+$previews = @($r.Output | Where-Object { $_ -like 'What if:*' })
+Check 'WhatIf previews all three steps' ($r.ExitCode -eq 0 -and $previews.Count -eq 3) "previews: $($previews.Count): $($r.Output -join ' | ')"
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }

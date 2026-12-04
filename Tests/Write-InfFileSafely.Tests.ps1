@@ -172,6 +172,25 @@ if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -
 else { Fail 'Failure with both files intact is retried 5 times, then reported unchanged' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
 Remove-TestDir $r.Dir
 
+# 5b. Another process writes the INF while a retry waits: the retry is not made and that change is kept.
+#     A breakpoint action on Start-Sleep stands in for the other process, writing during the wait.
+$global:otherWrite = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=changed-meanwhile', $CRLF)
+$global:waitPath = $null
+$breakpoint = Set-PSBreakpoint -Command 'Start-Sleep' -Action { if ($global:waitPath) { [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite) } }
+try {
+    $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.IO.IOException 'simulated 1176') } -Arrange { param($dir, $path) $global:waitPath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:waitPath = $null
+}
+$others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*changed the INF while the replace waited to retry*' -and $r.Attempts -eq 1 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite) -and $others.Count -eq 0) {
+    Pass 'A change made while a retry waits stops the retry and is kept'
+}
+else { Fail 'A change made while a retry waits stops the retry and is kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
 # 6. A non-IO failure (access denied) is not retried.
 $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.UnauthorizedAccessException 'simulated access denied') }
 if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -eq 1) { Pass 'Access denied is not retried and is reported unchanged' }
