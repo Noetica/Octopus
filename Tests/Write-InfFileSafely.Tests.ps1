@@ -272,6 +272,38 @@ if ($null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the IN
 else { Fail 'A change made after staging, before the first replace, is caught and kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
 Remove-TestDir $r.Dir
 
+# 5g. Another writer swaps a new INF into place (File.Replace on the path) while the final check has
+#     the INF open, before it reads any bytes. A breakpoint action on the check's MemoryStream stands
+#     in for that writer. The newer file must never be overwritten silently: either the swap is
+#     refused while the check reads, or the swap lands and the run stops with the swapped file kept.
+$global:swapPath = $null
+$global:swapOutcome = $null
+$global:swapBytes = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=swapped-in', $CRLF)
+$breakpoint = Set-PSBreakpoint -Variable reader -Mode Write -Action {
+    if (-not $global:swapPath) { return }
+    $source = Join-Path ([System.IO.Path]::GetDirectoryName($global:swapPath)) 'swap-source.inf'
+    [System.IO.File]::WriteAllBytes($source, $global:swapBytes)
+    try { [System.IO.File]::Replace($source, $global:swapPath, [NullString]::Value); $global:swapOutcome = 'swapped' }
+    catch { $global:swapOutcome = 'refused'; Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }
+    $global:swapPath = $null
+}
+try {
+    $r = Invoke-Safely $realReplace -Arrange { param($dir, $path) $global:swapPath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:swapPath = $null
+}
+$final = [System.IO.File]::ReadAllBytes($r.Path)
+$others = Get-Others $r.Dir
+$refusedOk = $global:swapOutcome -eq 'refused' -and $null -eq $r.Error -and (Test-SameBytes $final $new)
+$stoppedOk = $global:swapOutcome -eq 'swapped' -and $null -ne $r.Error -and (Test-SameBytes $final $global:swapBytes)
+if (($refusedOk -or $stoppedOk) -and $others.Count -eq 0) {
+    Pass "A swap of the INF during the final check never overwrites the newer file (swap $global:swapOutcome)"
+}
+else { Fail 'A swap of the INF during the final check never overwrites the newer file' "swap: $global:swapOutcome; error: $($r.Error); INF is ours: $(Test-SameBytes $final $new); INF is swapped: $(Test-SameBytes $final $global:swapBytes); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
+
 # 6. A non-IO failure (access denied) is not retried.
 $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.UnauthorizedAccessException 'simulated access denied') }
 if ($null -ne $r.Error -and "$($r.Error)" -like '*unchanged*' -and $r.Attempts -eq 1) { Pass 'Access denied is not retried and is reported unchanged' }
