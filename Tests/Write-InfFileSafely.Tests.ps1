@@ -185,7 +185,7 @@ finally {
     $global:waitPath = $null
 }
 $others = Get-Others $r.Dir
-if ($null -ne $r.Error -and "$($r.Error)" -like '*changed the INF while the replace waited to retry*' -and $r.Attempts -eq 1 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite) -and $others.Count -eq 0) {
+if ($null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*' -and $r.Attempts -eq 1 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite) -and $others.Count -eq 0) {
     Pass 'A change made while a retry waits stops the retry and is kept'
 }
 else { Fail 'A change made while a retry waits stops the retry and is kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
@@ -223,16 +223,54 @@ foreach ($case in @('released', 'held')) {
     $kept = Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite
     if ($case -eq 'released') {
         $name = 'A change held locked through a check is never replaced, and is kept once released'
-        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*changed the INF while the replace waited to retry*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
+        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
     }
     else {
         $name = 'An INF that stays unreadable after a failed replace is never replaced, and the error says so'
-        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*could then not be read to confirm*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
+        $ok = $null -ne $r.Error -and "$($r.Error)" -like '*could not be read to confirm*' -and $r.Attempts -eq 1 -and $kept -and $others.Count -eq 0
     }
     if ($ok) { Pass $name }
     else { Fail $name "error: $($r.Error); attempts: $($r.Attempts); waits: $global:waits; change kept: $kept; left: $($others -join ', ')" }
     Remove-TestDir $r.Dir
 }
+
+# 5e. -ExpectedBytes: the INF changed after the caller read it, before this function did. Nothing is
+#     staged or replaced, and the change is kept.
+$dir = New-TestDir
+$path = Join-Path $dir 'synthesys.inf'
+$changedMeanwhile = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=saved-meanwhile', $CRLF)
+[System.IO.File]::WriteAllBytes($path, $changedMeanwhile)
+$script:attempts = 0
+$err = $null
+try { Write-InfFileSafely -Path $path -Bytes $new -ExpectedBytes $old -ReplaceAction { param($s, $d, $b) $script:attempts++; [System.IO.File]::Replace($s, $d, $b) } }
+catch { $err = $_ }
+$others = Get-Others $dir
+if ($null -ne $err -and "$err" -like '*Another process changed the INF*' -and $script:attempts -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($path)) $changedMeanwhile) -and $others.Count -eq 0) {
+    Pass 'A change made before the function reads the INF is caught through -ExpectedBytes and kept'
+}
+else { Fail 'A change made before the function reads the INF is caught through -ExpectedBytes and kept' "error: $err; attempts: $script:attempts; left: $($others -join ', ')" }
+Remove-TestDir $dir
+
+# 5f. The INF changes after the new content is staged, before the first replace attempt. A breakpoint
+#     action on the start of the replace loop stands in for the other process.
+$global:otherWrite = ConvertTo-Bytes @('[System]', $CRLF, 'Key=old', $CRLF, 'Password=saved-before-replace', $CRLF)
+$global:waitPath = $null
+$breakpoint = Set-PSBreakpoint -Variable attempt -Mode Write -Action {
+    if ($global:waitPath) { [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite); $global:waitPath = $null }
+}
+try {
+    $r = Invoke-Safely $realReplace -Arrange { param($dir, $path) $global:waitPath = $path }
+}
+finally {
+    Remove-PSBreakpoint -Breakpoint $breakpoint
+    $global:waitPath = $null
+}
+$others = Get-Others $r.Dir
+if ($null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*' -and $r.Attempts -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($r.Path)) $global:otherWrite) -and $others.Count -eq 0) {
+    Pass 'A change made after staging, before the first replace, is caught and kept'
+}
+else { Fail 'A change made after staging, before the first replace, is caught and kept' "error: $($r.Error); attempts: $($r.Attempts); left: $($others -join ', ')" }
+Remove-TestDir $r.Dir
 
 # 6. A non-IO failure (access denied) is not retried.
 $r = Invoke-Safely { param($s, $d, $b) $script:attempts++; throw (New-Object System.UnauthorizedAccessException 'simulated access denied') }

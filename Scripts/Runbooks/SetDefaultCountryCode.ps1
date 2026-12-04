@@ -12,13 +12,17 @@ function Write-InfFileSafely {
     #      write the new content into it.
     #   3. Swap it in with File.Replace, keeping the old INF as a backup file. Retry while the INF
     #      and the staging file are both intact, for example when a virus scanner holds one open.
-    #      After each wait, replace again only once the INF reads back unchanged: stop if another
-    #      process changed it, rather than undo that change, and never replace an INF unread.
+    #      Just before each attempt, including the first, the INF must read back with the bytes the
+    #      new content was built from (-ExpectedBytes, or the INF as read here): stop if another
+    #      process changed it, rather than undo that change, and never replace an INF unread. Only
+    #      the moment between that check and File.Replace is unguarded; this is accepted risk.
     #   4. On success, delete the backup; it holds the old INF, which may include passwords.
     #   5. On failure, decide from the disk: report the INF unchanged only if it still holds its
     #      original bytes; restore it from the backup if Windows left it missing; otherwise keep
     #      the backup and the new content and report both paths.
     #
+    # -ExpectedBytes is the INF as the caller read it to build $Bytes. Pass it, so a change made
+    # after that read is not undone. Without it, the INF as read here is used.
     # -ReplaceAction is for tests only. It defaults to [System.IO.File]::Replace.
     param(
         [Parameter(Mandatory = $true)]
@@ -27,6 +31,9 @@ function Write-InfFileSafely {
         [Parameter(Mandatory = $true)]
         [AllowEmptyCollection()]
         [byte[]]$Bytes,
+
+        [AllowEmptyCollection()]
+        [byte[]]$ExpectedBytes,
 
         [scriptblock]$ReplaceAction = { param($Source, $Destination, $Backup) [System.IO.File]::Replace($Source, $Destination, $Backup) }
     )
@@ -46,7 +53,15 @@ function Write-InfFileSafely {
         return ([Convert]::ToBase64String($actual) -ceq [Convert]::ToBase64String($Expected))
     }
 
+    $changedText = 'Another process changed the INF after this run read it, so it was not replaced. The INF keeps that change and has none of this run''s. Run again.'
+
     $original = [System.IO.File]::ReadAllBytes($Path)
+    if ($PSBoundParameters.ContainsKey('ExpectedBytes')) {
+        if ([Convert]::ToBase64String($original) -cne [Convert]::ToBase64String($ExpectedBytes)) {
+            throw "Could not replace INF file ${Path}: $changedText"
+        }
+        $original = $ExpectedBytes
+    }
 
     if ((New-Object System.IO.FileInfo($Path)).IsReadOnly) {
         throw "INF file is read-only: $Path. Nothing was written."
@@ -144,31 +159,31 @@ namespace Noetica.Def323 {
     # 3. Replace, keeping a backup. Retry only while nothing has moved.
     $failure = $null
     for ($attempt = 1; $attempt -le 5; $attempt++) {
-        if ($attempt -gt 1) {
-            # Another process may have written the INF during the wait, and replacing it would undo
-            # that change. So replace again only after the INF reads back with its original bytes.
-            # An INF that cannot be read (held open) is not replaced: the next attempt checks again.
-            Start-Sleep -Milliseconds (200 * ($attempt - 1))
-            $current = $null
+        if ($attempt -gt 1) { Start-Sleep -Milliseconds (200 * ($attempt - 1)) }
+        # Just before each attempt, including the first, the INF must still hold the bytes the new
+        # content was built from. Another process may have written it since, and replacing it would
+        # undo that change. An INF that cannot be read (held open) is not replaced: the next attempt
+        # checks again. Only the moment between this check and the replace is unguarded.
+        $earlier = if ($null -ne $failure) { "$(Get-ExceptionMessage $failure) " } else { '' }
+        $current = $null
+        try {
+            $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
             try {
-                $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-                try {
-                    $reader = New-Object System.IO.MemoryStream
-                    $stream.CopyTo($reader)
-                    $current = $reader.ToArray()
-                }
-                finally { $stream.Dispose() }
+                $reader = New-Object System.IO.MemoryStream
+                $stream.CopyTo($reader)
+                $current = $reader.ToArray()
             }
-            catch { }
-            if ($null -eq $current) {
-                if ($attempt -lt 5) { continue }
-                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
-                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) It could then not be read to confirm that no other process had changed it, so it was not replaced. The INF has none of this run's changes. Run again."
-            }
-            if ([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
-                if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
-                throw "Could not replace INF file ${Path}: $(Get-ExceptionMessage $failure) Another process changed the INF while the replace waited to retry, so it was not replaced. The INF keeps that change and has none of this run's. Run again."
-            }
+            finally { $stream.Dispose() }
+        }
+        catch { }
+        if ($null -eq $current) {
+            if ($attempt -lt 5) { continue }
+            if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+            throw "Could not replace INF file ${Path}: ${earlier}The INF could not be read to confirm that no other process had changed it, so it was not replaced. The INF has none of this run's changes. Run again."
+        }
+        if ([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
+            if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+            throw "Could not replace INF file ${Path}: ${earlier}$changedText"
         }
         try {
             & $ReplaceAction $staging $Path $backup

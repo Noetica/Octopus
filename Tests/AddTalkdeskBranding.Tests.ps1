@@ -283,7 +283,7 @@ $infForAction = $site.Inf
 $breakpoint = Set-PSBreakpoint -Script $scriptPath -Variable outputBytes -Mode Write -Action { [System.IO.File]::WriteAllBytes($infForAction, $changed) }
 try { $err = Invoke-Runbook $site }
 finally { Remove-PSBreakpoint -Breakpoint $breakpoint }
-Check 'Concurrent change: fails' ($null -ne $err -and "$err" -like '*changed on disk*') "$err"
+Check 'Concurrent change: fails' ($null -ne $err -and "$err" -like '*Another process changed the INF*') "$err"
 Check 'Concurrent change: the other change is kept, no XML or TXT created' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $changed) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt))
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
 
@@ -340,6 +340,23 @@ $err = Invoke-Runbook $site
 Check 'Re-run after a killed write: XML created in full' ($null -eq $err -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Xml)) $xmlBytes)) "$err"
 Check 'Re-run after a killed write: TXT created' (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Txt)) (ConvertTo-Bytes @('TalkdeskBranded')))
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
+# 27-28. Another step saves a secret inside Write-InfFileSafely: just before it reads the INF, and
+#        after it stages the new content but before the first replace. Both are caught through
+#        -ExpectedBytes: the saved secret is kept, and no property file is created.
+foreach ($point in @(@{ Name = 'before Write-InfFileSafely reads the INF'; Variable = 'onWindows' }, @{ Name = 'after staging, before the first replace'; Variable = 'attempt' })) {
+    $site = New-Site $typical
+    $global:otherWrite = ConvertTo-Bytes @('[SynthesysSwitch]', $CRLF, 'TalkdeskOAUTHClientSecret=!saved', $CRLF, 'MaxRingTime=20', $CRLF)
+    $global:waitPath = $site.Inf
+    $breakpoint = Set-PSBreakpoint -Script $scriptPath -Variable $point.Variable -Mode Write -Action {
+        if ($global:waitPath) { [System.IO.File]::WriteAllBytes($global:waitPath, $global:otherWrite); $global:waitPath = $null }
+    }
+    try { $err = Invoke-Runbook $site }
+    finally { Remove-PSBreakpoint -Breakpoint $breakpoint; $global:waitPath = $null }
+    $others = @(Get-ChildItem -LiteralPath $site.Dir -Force -Filter '.synthesys.inf.*')
+    Check "Change saved $($point.Name): fails, keeps the change, creates no property file" ($null -ne $err -and "$err" -like '*Another process changed the INF*' -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $global:otherWrite) -and -not (Test-Path -LiteralPath $site.Xml) -and -not (Test-Path -LiteralPath $site.Txt) -and $others.Count -eq 0) "error: $err; staging or backup left: $($others.Count)"
+    Remove-Item -LiteralPath $site.Dir -Recurse -Force
+}
 
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
