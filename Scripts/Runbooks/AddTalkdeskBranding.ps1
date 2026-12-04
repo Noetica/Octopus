@@ -276,6 +276,7 @@ function New-FileIfMissing {
         [byte[]]$Bytes
     )
 
+    $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     if ([System.IO.File]::Exists($Path)) {
         Write-Host "Already exists, left unchanged: $Path"
         return $false
