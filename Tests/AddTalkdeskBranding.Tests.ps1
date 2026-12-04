@@ -209,6 +209,17 @@ $err = Invoke-Runbook $site -UseOctopusVariable
 Check 'Noetica.Inf: INF updated' ($null -eq $err -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter)) "$err"
 Remove-Item -LiteralPath $site.Dir -Recurse -Force
 
+# 13. The inserted lines must leave the existing LF blank line intact in a mixed-ending INF.
+$cr = "`r"
+$before = @('[System]', $cr, 'Server=X', $cr, '[SynthesysSwitch]', $CRLF, 'MaxRingTime=20', $CRLF)
+$after = @($LF, '[Other]', $CRLF)
+$inserted = $added -replace $CRLF, $cr
+$inserted[-1] = $CRLF
+$site = New-Site (ConvertTo-Bytes ($before + $after))
+$err = Invoke-Runbook $site
+Assert-Bytes 'Mixed endings: insertion preserves the LF blank line' (ConvertTo-Bytes ($before + $inserted + $after)) ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $err })
+Remove-Item -LiteralPath $site.Dir -Recurse -Force
+
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
 if ($script:failures -gt 0) { exit 1 }

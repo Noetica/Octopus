@@ -490,10 +490,17 @@ for ($i = $sectionEnd; $i -gt $sectionStart; $i--) {
 }
 # The line before the new ones gains a line ending if it had none (the end of the file).
 if ($lines[$insertAt - 1].Ending -eq '') { $lines[$insertAt - 1].Ending = $newLine }
+$lastInsertedEnding = $newLine
+if ($newLine -eq "`r" -and $insertAt -lt $lines.Count -and
+    $lines[$insertAt].Text -eq '' -and $lines[$insertAt].Ending -eq "`n") {
+    # Keep the existing LF blank line from merging with the inserted CR.
+    $lastInsertedEnding = "`r`n"
+}
 foreach ($setting in $missing) {
     $lines.Insert($insertAt, [PSCustomObject]@{ Text = "$($setting.Key)=$($setting.Value)"; Ending = $newLine })
     $insertAt++
 }
+$lines[$insertAt - 1].Ending = $lastInsertedEnding
 
 $builder = New-Object System.Text.StringBuilder
 foreach ($line in $lines) {
