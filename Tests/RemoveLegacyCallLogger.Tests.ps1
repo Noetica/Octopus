@@ -6,8 +6,9 @@
     Every case runs the runbook against a fresh temp folder holding its own synthesys.inf and a fake
     dotnet, and against its own registry keys under HKCU, never the live C:\Synthesys or the HKLM
     keys. A background job stands in for the Control Program: it takes requests from the ControlPanel
-    key, marks a stopped service Stopped in the ServicesManager key, and logs each request it took.
-    The identical copy of Write-InfFileSafely is checked by Tests\Write-InfFileSafely.Tests.ps1.
+    key, marks a stopped service Stopped in the ServicesManager key, drops the legacy entry on a
+    reload, and logs each request it took. The identical copy of Write-InfFileSafely is checked by
+    Tests\Write-InfFileSafely.Tests.ps1.
 
         powershell -NoProfile -File .\Tests\RemoveLegacyCallLogger.Tests.ps1
         pwsh       -NoProfile -File .\Tests\RemoveLegacyCallLogger.Tests.ps1
@@ -40,12 +41,13 @@ $newValue = 'CallLogger,CallLogger,StartCallLogger.bat,30,Running'
 $otherValue = 'HistoryLogger,Writes CRM history, with a comma,HistoryLogger.exe,40,Running'
 
 $runtime10 = 'Microsoft.NETCore.App 10.0.1 [C:\Program Files\dotnet\shared\Microsoft.NETCore.App]'
+$runtime10Preview = 'Microsoft.NETCore.App 10.0.0-rc.2.25502.107 [C:\Program Files\dotnet\shared\Microsoft.NETCore.App]'
 $runtime8 = 'Microsoft.NETCore.App 8.0.22 [C:\Program Files\dotnet\shared\Microsoft.NETCore.App]'
 
 function New-Site {
     # A temp folder with synthesys.inf holding $InfBytes and a fake dotnet that lists $Runtimes, plus
     # registry keys under HKCU holding $Services (id -> value) and an empty ControlPanel key.
-    param([byte[]]$InfBytes, [hashtable]$Services, [string[]]$Runtimes, [switch]$NoServicesKey)
+    param([byte[]]$InfBytes, [hashtable]$Services, [string[]]$Runtimes, [switch]$NoServicesKey, [string]$DotnetFolder = '')
     if ($null -eq $Services) { $Services = @{ $legacyId = $legacyValue; $otherId = $otherValue } }
     if ($null -eq $Runtimes) { $Runtimes = @($runtime8, $runtime10) }
     $id = [guid]::NewGuid().ToString('N')
@@ -53,7 +55,12 @@ function New-Site {
     New-Item -ItemType Directory -Path $dir | Out-Null
     $inf = Join-Path $dir 'synthesys.inf'
     [System.IO.File]::WriteAllBytes($inf, $InfBytes)
-    $dotnet = Join-Path $dir 'dotnet.cmd'
+    $dotnetDir = $dir
+    if ($DotnetFolder) {
+        $dotnetDir = Join-Path $dir $DotnetFolder
+        New-Item -ItemType Directory -Path $dotnetDir -Force | Out-Null
+    }
+    $dotnet = Join-Path $dotnetDir 'dotnet.cmd'
     $cmd = @('@echo off') + @($Runtimes | ForEach-Object { "echo $_" })
     [System.IO.File]::WriteAllLines($dotnet, [string[]]$cmd, [System.Text.Encoding]::ASCII)
     $key = "$registryRoot\$id"
@@ -83,7 +90,9 @@ function Remove-Site($Site) {
 }
 
 function Get-ServiceValue($Site, [string]$Id) {
-    return [string](Get-ItemProperty -LiteralPath $Site.Services -Name $Id).$Id
+    $item = Get-ItemProperty -LiteralPath $Site.Services -Name $Id -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    return [string]$item.$Id
 }
 
 function Get-Requests($Site) {
@@ -95,13 +104,14 @@ function Get-Requests($Site) {
 
 function Get-OtherFiles($Site) {
     # Names in the site folder other than the fixtures (staging or backup files left behind).
-    return @(Get-ChildItem -LiteralPath $Site.Dir -Force | Where-Object { $_.Name -notin @('synthesys.inf', 'dotnet.cmd', 'requests.log') } | ForEach-Object Name)
+    return @(Get-ChildItem -LiteralPath $Site.Dir -Force -File | Where-Object { $_.Name -notin @('synthesys.inf', 'dotnet.cmd', 'requests.log') } | ForEach-Object Name)
 }
 
 function Start-FakeControlProgram {
-    # Behaviour: Normal takes every request and marks a stopped service Stopped. IgnoreStop never
+    # Behaviour: Normal takes every request, marks a stopped service Stopped and drops the legacy
+    # entry on a reload, as the real Control Program does when it re-reads the INF. IgnoreStop never
     # takes a Stop request. TakeButNoStop takes it without changing the status. NoReload never takes
-    # ReloadServices.
+    # ReloadServices. ReloadKeepsLegacy takes the reload but keeps the legacy entry listed.
     param($Site, [string]$Behaviour = 'Normal')
     return Start-Job -ArgumentList $Site.Services, $Site.Control, $Site.Log, $Behaviour, 60 -ScriptBlock {
         param($services, $control, $log, $behaviour, $seconds)
@@ -123,7 +133,19 @@ function Start-FakeControlProgram {
                         }
                     }
                 }
-                elseif ($request -eq 'ReloadServices' -and $behaviour -eq 'NoReload') { $take = $false }
+                elseif ($request -eq 'ReloadServices') {
+                    if ($behaviour -eq 'NoReload') { $take = $false }
+                    elseif ($behaviour -ne 'ReloadKeepsLegacy' -and (Test-Path -LiteralPath $services)) {
+                        $all = Get-ItemProperty -LiteralPath $services
+                        foreach ($property in $all.PSObject.Properties) {
+                            if ($property.Name -like 'PS*') { continue }
+                            $fields = ([string]$property.Value).Split(',')
+                            if ($fields.Count -ge 5 -and $fields[$fields.Count - 3].Trim() -ieq 'CallLogger.exe') {
+                                Remove-ItemProperty -LiteralPath $services -Name $property.Name
+                            }
+                        }
+                    }
+                }
                 if ($take) {
                     Add-Content -LiteralPath $log -Value $request -Encoding Ascii
                     Remove-ItemProperty -LiteralPath $control -Name 'Request'
@@ -181,30 +203,41 @@ $typicalAfter = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$legac
 
 Write-Host "RemoveLegacyCallLogger tests under PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
 
-# 1. A typical tenant: the legacy service is stopped, its line commented out, the services reloaded.
+# 1. A typical tenant: the legacy service is stopped, its line commented out, the services reloaded
+#    and the Control Program no longer lists the legacy entry.
 $site = New-Site $typical
 $r = Invoke-Runbook $site
 Check 'Typical: runs without error' ($null -eq $r.Error) "$($r.Error)"
 Assert-Bytes 'Typical: only the legacy line is commented out, every other byte kept' $typicalAfter ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $null })
 $requests = Get-Requests $site
 Check 'Typical: Stop for the legacy id, then ReloadServices' (($requests -join '|') -eq "Stop:$legacyId|ReloadServices") "$($requests -join ', ')"
-Check 'Typical: the legacy entry reads Stopped, the other is untouched' ((Get-ServiceValue $site $legacyId).EndsWith(',Stopped') -and (Get-ServiceValue $site $otherId) -eq $otherValue)
+Check 'Typical: the legacy entry is gone after the reload, the other is untouched' ($null -eq (Get-ServiceValue $site $legacyId) -and (Get-ServiceValue $site $otherId) -eq $otherValue)
 Check 'Typical: no staging or backup file left' ((Get-OtherFiles $site).Count -eq 0) "$((Get-OtherFiles $site) -join ', ')"
 Check 'Typical: no warnings' ($r.Warnings.Count -eq 0) "$($r.Warnings -join ' | ')"
 Remove-Site $site
 
-# 2. A retired tenant: nothing happens, nothing is requested.
-$site = New-Site $typicalAfter
+# 2. A retired tenant: nothing happens, nothing is requested. If the Control Program still lists the
+#    legacy entry (an earlier reload did not complete), only a reload is requested.
+$site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
 $infTime = (Get-Item -LiteralPath $site.Inf).LastWriteTimeUtc
 $r = Invoke-Runbook $site
 Check 'Retired: runs without error' ($null -eq $r.Error) "$($r.Error)"
 Check 'Retired: INF not rewritten' ((Get-Item -LiteralPath $site.Inf).LastWriteTimeUtc -eq $infTime -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter))
 Check 'Retired: no request sent' ((Get-Requests $site).Count -eq 0) "$((Get-Requests $site) -join ', ')"
-Check 'Retired: the legacy entry is left alone' ((Get-ServiceValue $site $legacyId) -eq $legacyValue)
+Remove-Site $site
+$site = New-Site $typicalAfter
+$r = Invoke-Runbook $site
+Check 'Retired, stale entry: runs without error' ($null -eq $r.Error) "$($r.Error)"
+Check 'Retired, stale entry: only a reload is requested and the entry is gone' (((Get-Requests $site) -join '|') -eq 'ReloadServices' -and $null -eq (Get-ServiceValue $site $legacyId) -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter)) "$((Get-Requests $site) -join ', ')"
+Remove-Site $site
+$site = New-Site $typicalAfter
+$r = Invoke-Runbook $site -WhatIf
+Check 'Retired, stale entry, WhatIf: nothing requested, entry kept' ($null -eq $r.Error -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $legacyId) -eq $legacyValue) "$($r.Error)"
 Remove-Site $site
 
-# 3. InsertMethod: only an unset, blank or BulkClass tenant is cut over.
-foreach ($case in @('InsertMethod=BulkFiles', 'insertmethod = InsertStatement', 'InsertMethod=Foo')) {
+# 3. InsertMethod: only an unset, blank or BulkClass tenant is cut over. Quotes are stripped as
+#    GetPrivateProfileString strips them.
+foreach ($case in @('InsertMethod=BulkFiles', 'insertmethod = InsertStatement', 'InsertMethod=Foo', 'InsertMethod="BulkFiles"')) {
     $in = New-Inf $systemLines @($case, 'BulkLockTimeout=30000') @($legacyLine)
     $site = New-Site $in
     $r = Invoke-Runbook $site
@@ -212,7 +245,7 @@ foreach ($case in @('InsertMethod=BulkFiles', 'insertmethod = InsertStatement', 
     Check "InsertMethod refused ($case): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
     Remove-Site $site
 }
-foreach ($case in @(@('InsertMethod=bulkclass'), @('InsertMethod='), @(';InsertMethod=InsertStatement'), $null)) {
+foreach ($case in @(@('InsertMethod=bulkclass'), @('InsertMethod='), @('InsertMethod="BulkClass"'), @(';InsertMethod=InsertStatement'), $null)) {
     $label = if ($null -eq $case) { 'no [CallLogger] section' } else { $case[0] }
     $in = New-Inf $systemLines $case @($legacyLine)
     $expected = New-Inf $systemLines $case @(";$legacyLine")
@@ -229,6 +262,7 @@ $tenantCases = @(
     @{ Label = 'commented out'; Inf = (New-Inf @(';TenantName=Contoso') $callLoggerLines @($legacyLine)) },
     @{ Label = 'non-ASCII (Windows-1252)'; Inf = (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcute, $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF)) },
     @{ Label = 'non-ASCII (UTF-8)'; Inf = (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Caf', $eAcuteUtf8, $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF)) },
+    @{ Label = 'control character'; Inf = (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Con', 0x09, 'toso', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF)) },
     @{ Label = 'no [System] section'; Inf = (New-Inf $null $callLoggerLines @($legacyLine)) }
 )
 foreach ($case in $tenantCases) {
@@ -240,11 +274,21 @@ foreach ($case in $tenantCases) {
     Remove-Site $site
 }
 
-# 5. The .NET 10 runtime must be there; dotnet itself must be there.
+# 5. The runtime: an x64 release .NET 10 must be listed by the host the worker will use.
 $site = New-Site $typical -Runtimes @($runtime8)
 $r = Invoke-Runbook $site
 Check 'Runtime missing: fails naming the runtime' ($null -ne $r.Error -and "$($r.Error)" -like '*.NET 10 runtime*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
 Check 'Runtime missing: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical -Runtimes @($runtime8, $runtime10Preview)
+$r = Invoke-Runbook $site
+Check 'Preview runtime only: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*release .NET 10 runtime*') "$($r.Error)"
+Check 'Preview runtime only: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical -DotnetFolder 'Program Files (x86)\dotnet'
+$r = Invoke-Runbook $site
+Check '32-bit host: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*32-bit*') "$($r.Error)"
+Check '32-bit host: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 $site = New-Site $typical
 $r = Invoke-Runbook $site -DotnetPath (Join-Path $site.Dir 'no-such-dotnet.cmd')
@@ -252,17 +296,31 @@ Check 'dotnet missing: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*dot
 Check 'dotnet missing: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 
-# 6. Both entries present, both named CallLogger: only the one whose executable is CallLogger.exe is
-#    stopped, and only its line is commented out. A description with a comma does not confuse it.
+# 6. The new worker already active beside legacy: the Control Program stops by window title, which
+#    both share, so the runbook refuses rather than risk stopping the new worker. Both the INF and the
+#    Control Program are checked.
 $in = New-Inf $systemLines $callLoggerLines @($telephonyLine, $newLine, $legacyLine, $historyLine)
-$expected = New-Inf $systemLines $callLoggerLines @($telephonyLine, $newLine, ";$legacyLine", $historyLine)
 $site = New-Site $in -Services @{ $newId = $newValue; $legacyId = $legacyValue; $otherId = $otherValue }
 $r = Invoke-Runbook $site
-Check 'Both entries: runs without error' ($null -eq $r.Error) "$($r.Error)"
-Assert-Bytes 'Both entries: the StartCallLogger.bat line stays active' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $null })
-$requests = Get-Requests $site
-Check 'Both entries: only the legacy id is stopped' (($requests -join '|') -eq "Stop:$legacyId|ReloadServices") "$($requests -join ', ')"
-Check 'Both entries: the new entry still reads Running' ((Get-ServiceValue $site $newId) -eq $newValue)
+Check 'Both entries: fails naming the order' ($null -ne $r.Error -and "$($r.Error)" -like '*cutover order was not followed*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Both entries: INF unchanged, nothing requested, both entries kept' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $newId) -eq $newValue -and (Get-ServiceValue $site $legacyId) -eq $legacyValue)
+Remove-Site $site
+$site = New-Site $typical -Services @{ $newId = $newValue; $legacyId = $legacyValue }
+$r = Invoke-Runbook $site
+Check 'New entry in the Control Program only: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*cutover order was not followed*') "$($r.Error)"
+Check 'New entry in the Control Program only: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'New line in the INF only: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*cutover order was not followed*') "$($r.Error)"
+Check 'New line in the INF only: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+# A commented-out new line, as rollback leaves it, is not active.
+$in = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$newLine", $legacyLine, $historyLine)
+$expected = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$newLine", ";$legacyLine", $historyLine)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Assert-Bytes 'Commented new line (after rollback): legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
 # 7. The legacy executable given with a folder, in a file with LF endings, a Windows-1252 byte, a
@@ -306,7 +364,7 @@ Check 'Never Stopped: fails and says the INF is unchanged' ($null -ne $r.Error -
 Check 'Never Stopped: INF unchanged, no reload' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId")
 Remove-Site $site
 
-# 12. No ServicesManager key (the Control Program is not running): a warning, the line is still
+# 12. No ServicesManager key (the Control Program lists nothing): a warning, the line is still
 #     commented out and the reload is still requested.
 $site = New-Site $typical -NoServicesKey
 $r = Invoke-Runbook $site
@@ -319,7 +377,7 @@ $stoppedValue = $legacyValue.Substring(0, $legacyValue.LastIndexOf(',') + 1) + '
 $site = New-Site $typical -Services @{ $legacyId = $stoppedValue; $otherId = $otherValue }
 $r = Invoke-Runbook $site
 Check 'Already Stopped: runs without error' ($null -eq $r.Error) "$($r.Error)"
-Check 'Already Stopped: no Stop request, line commented out, reload requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and ((Get-Requests $site) -join '|') -eq 'ReloadServices')
+Check 'Already Stopped: no Stop request, line commented out, reload requested, entry gone' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and ((Get-Requests $site) -join '|') -eq 'ReloadServices' -and $null -eq (Get-ServiceValue $site $legacyId))
 Remove-Site $site
 
 # 14. The INF path comes from the Octopus variable Noetica.Inf when -InfPath is not given.
@@ -336,11 +394,17 @@ Check 'No services section: fails' ($null -ne $r.Error -and "$($r.Error)" -like 
 Check 'No services section: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 
-# 16. The Control Program never takes the reload request: the INF is updated and a warning says so.
+# 16. The reload is not completed: the INF is already updated, and the runbook fails saying so,
+#     whether the request is never taken or the legacy entry stays listed.
 $site = New-Site $typical
 $r = Invoke-Runbook $site -Behaviour NoReload -Timeout 2
-Check 'Reload not taken: runs with a warning' ($null -eq $r.Error -and $r.Warnings.Count -eq 1 -and $r.Warnings[0] -like '*ReloadServices*') "error: $($r.Error); warnings: $($r.Warnings -join ' | ')"
+Check 'Reload not taken: fails and says the INF is updated' ($null -ne $r.Error -and "$($r.Error)" -like '*ReloadServices*' -and "$($r.Error)" -like '*INF is updated*') "$($r.Error)"
 Check 'Reload not taken: INF updated' (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter)
+Remove-Site $site
+$site = New-Site $typical
+$r = Invoke-Runbook $site -Behaviour ReloadKeepsLegacy -Timeout 2
+Check 'Legacy still listed after reload: fails and says the INF is updated' ($null -ne $r.Error -and "$($r.Error)" -like '*still lists*' -and "$($r.Error)" -like '*INF is updated*') "$($r.Error)"
+Check 'Legacy still listed after reload: INF updated, reload was requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices")
 Remove-Site $site
 
 # 17. Another step writes the INF after the runbook read it: the runbook stops and keeps that change.

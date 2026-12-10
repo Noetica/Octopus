@@ -16,9 +16,19 @@
         keeps the legacy CallLogger: the runbook stops and names the value it found.
       - [System] TenantName is set, non-blank and plain ASCII. The worker's PhUtilDotNetCore refuses
         to start otherwise (ENG-1133), which would leave the tenant with no CallLogger at all.
-      - The .NET 10 runtime (Microsoft.NETCore.App 10.x) is installed, for the same reason.
+      - An x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x with no prerelease suffix) is
+        installed where the worker's apphost will look for it: DOTNET_ROOT if set, else the x64
+        install location the installer registers under HKLM\SOFTWARE\dotnet\Setup, else
+        Program Files\dotnet. The PATH is not consulted: it can point at an x86 or preview install
+        the x64 worker cannot use.
       - [System Services] has an active line whose executable is CallLogger.exe. If it has none, the
-        legacy CallLogger is already retired: the runbook says so and changes nothing.
+        legacy CallLogger is already retired: the runbook says so and changes nothing, except that a
+        legacy entry the Control Program still lists is reloaded away.
+      - The new worker's StartCallLogger.bat entry is not already active, in the INF or in the
+        Control Program. If it is, the cutover order was not followed. The Control Program stops a
+        service by its window title, which both entries share, so the runbook refuses rather than
+        risk stopping the new worker: comment that line out, reload, run this runbook again, then
+        deploy.
 
     Then, in this order:
       1. Stops the legacy CallLogger through the Control Program: a Stop request for the
@@ -32,7 +42,9 @@
          and its own line ending, a byte order mark is kept, and the file is replaced through a staged
          copy (Write-InfFileSafely), never written in place. If the INF changed on disk after it was
          read, the runbook stops and keeps that change.
-      3. Asks the Control Program to reload its service list (ReloadServices).
+      3. Asks the Control Program to reload its service list (ReloadServices) and waits until it
+         no longer lists the legacy entry. If that does not happen in time the runbook fails, with
+         the INF already updated: reload the services by hand and run it again.
 
     Running it again on a retired tenant changes nothing. Rollback (stop the new worker, comment its
     line out, uncomment the legacy line, reload, start) is documented in the nub_svc_calllogger
@@ -51,8 +63,10 @@
     The registry key the Control Program takes requests from. Defaults to the live key.
 
 .PARAMETER DotnetPath
-    The dotnet host asked for its runtime list. Defaults to dotnet on the PATH, falling back to
-    the one under Program Files when a tentacle started before the install has no PATH entry yet.
+    The dotnet host asked for its runtime list. By default the runbook resolves the x64 install the
+    worker's apphost will use (DOTNET_ROOT, the registered x64 install location, then
+    Program Files\dotnet), never the PATH. Set it only to test the runbook against another host; a
+    host under Program Files (x86) is refused.
 
 .PARAMETER StopTimeoutSeconds
     How long to wait for the Control Program to take the Stop request and report the legacy
@@ -80,8 +94,7 @@ param(
     [string]$ControlPanelPath = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ControlPanel',
 
     [Parameter(Mandatory = $false)]
-    [ValidateNotNullOrEmpty()]
-    [string]$DotnetPath = 'dotnet',
+    [string]$DotnetPath,
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 3600)]
@@ -385,6 +398,17 @@ function Find-Section($Lines, [string]$Name) {
     return [PSCustomObject]@{ Start = $start; End = $end }
 }
 
+function Get-ServiceLines($Lines, $Section, [string]$Executable) {
+    # Indices of the active [System Services] lines whose executable (the first field) is $Executable.
+    $found = @()
+    for ($i = $Section.Start + 1; $i -le $Section.End; $i++) {
+        $text = $Lines[$i].Text
+        if (-not (Test-ActiveLine $text)) { continue }
+        if ([string]::Equals((Get-LeafName ($text.Split(',')[0])), $Executable, [StringComparison]::OrdinalIgnoreCase)) { $found += $i }
+    }
+    return $found
+}
+
 function Get-SectionValue($Lines, $Section, [string]$Key) {
     # The value of the first active Key= line in the section, trimmed; $null when there is none.
     $keyPattern = '^[ \t]*' + [regex]::Escape($Key) + '[ \t]*=(.*)$'
@@ -425,8 +449,14 @@ function Get-ServiceEntries([string]$Path) {
     return $entries
 }
 
+function Get-EntriesByExecutable([string]$Path, [string]$Executable) {
+    # Callers wrap the result in @(): Windows PowerShell unrolls a one-element array on return, and a
+    # lone object has no Count there.
+    return @(Get-ServiceEntries $Path | Where-Object { [string]::Equals((Get-LeafName $_.Executable), $Executable, [StringComparison]::OrdinalIgnoreCase) })
+}
+
 function Get-LegacyEntries([string]$Path) {
-    return @(Get-ServiceEntries $Path | Where-Object { [string]::Equals((Get-LeafName $_.Executable), $legacyExecutable, [StringComparison]::OrdinalIgnoreCase) })
+    return Get-EntriesByExecutable $Path $legacyExecutable
 }
 
 function Test-RequestPending([string]$Path) {
@@ -454,6 +484,24 @@ function Wait-ForStopped([string]$Path, [string]$Id, [datetime]$Deadline) {
         $entry = Get-ServiceEntries $Path | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
         if ($null -eq $entry -or [string]::Equals($entry.Status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) { return $true }
         if ((Get-Date) -ge $Deadline) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Invoke-ServiceReload([datetime]$Deadline, [string]$InfState) {
+    # Asks the Control Program to reload its service list and waits until it no longer lists the
+    # legacy CallLogger. Throws, naming the INF's state, when the request is not taken or the entry
+    # is still there at the deadline: a legacy entry the Control Program still manages can be
+    # started again.
+    if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $Deadline)) {
+        throw "The Control Program did not take the ReloadServices request within $StopTimeoutSeconds seconds. $InfState Reload the services by hand, check that the Control Program no longer lists $legacyExecutable, and run this runbook again."
+    }
+    while ($true) {
+        $remaining = @(Get-LegacyEntries $ServicesManagerPath)
+        if ($remaining.Count -eq 0) { return }
+        if ((Get-Date) -ge $Deadline) {
+            throw "The Control Program still lists $legacyExecutable after the reload ($($remaining.Count) entry/entries). $InfState Reload the services by hand, check that the entry is gone, and run this runbook again."
+        }
         Start-Sleep -Milliseconds 500
     }
 }
@@ -561,48 +609,99 @@ if ($tenantName -match '[^\x20-\x7E]') {
 }
 Write-Host "[System] TenantName is $tenantName."
 
-# 3. The .NET 10 runtime. The InstallDotNet10 runbook installs it; this only confirms it is there.
-#    A tentacle started before the install may not have the new PATH yet, so the default also
-#    looks in the install folder.
-$dotnet = Get-Command $DotnetPath -ErrorAction SilentlyContinue
-if ($null -eq $dotnet -and $DotnetPath -eq 'dotnet') {
-    $installed = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
-    if (Test-Path -LiteralPath $installed -PathType Leaf) { $dotnet = Get-Command $installed }
+# 3. An x64 release .NET 10 runtime where the worker's apphost will look: DOTNET_ROOT, the x64
+#    install location the installer registers, then Program Files\dotnet. The PATH is not consulted:
+#    it can point at an x86 or preview install the x64 worker cannot use. The InstallDotNet10
+#    runbook installs the runtime; this only confirms it is there.
+function Resolve-DotnetHost([string]$Explicit) {
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
+    $candidates = @()
+    foreach ($name in @('DOTNET_ROOT_X64', 'DOTNET_ROOT')) {
+        $root = [Environment]::GetEnvironmentVariable($name)
+        if (-not [string]::IsNullOrWhiteSpace($root)) { $candidates += (Join-Path $root 'dotnet.exe') }
+    }
+    try {
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $key = $hive.OpenSubKey('SOFTWARE\dotnet\Setup\InstalledVersions\x64')
+            if ($null -ne $key) {
+                try {
+                    $location = [string]$key.GetValue('InstallLocation')
+                    if (-not [string]::IsNullOrWhiteSpace($location)) { $candidates += (Join-Path $location 'dotnet.exe') }
+                }
+                finally { $key.Close() }
+            }
+        }
+        finally { $hive.Close() }
+    }
+    catch { }
+    $programFiles = [Environment]::GetEnvironmentVariable('ProgramW6432')
+    if ([string]::IsNullOrWhiteSpace($programFiles)) { $programFiles = $env:ProgramFiles }
+    $candidates += (Join-Path $programFiles 'dotnet\dotnet.exe')
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
 }
-if ($null -eq $dotnet) {
-    throw "dotnet was not found ($DotnetPath), so the .NET 10 runtime the new statistics worker needs is not installed. Run the InstallDotNet10 runbook first. Nothing was changed."
+
+$dotnetHost = Resolve-DotnetHost $DotnetPath
+if ($null -eq $dotnetHost) {
+    throw "dotnet was not found: no x64 host under DOTNET_ROOT, the registered x64 install location or Program Files\dotnet, so the .NET 10 runtime the new statistics worker needs is not installed. Run the InstallDotNet10 runbook first. Nothing was changed."
 }
-$runtimes = @(& $dotnet.Source --list-runtimes | ForEach-Object { "$_" })
+if (-not (Test-Path -LiteralPath $dotnetHost -PathType Leaf)) {
+    throw "dotnet was not found at $dotnetHost. Nothing was changed."
+}
+if ($dotnetHost -match '\\Program Files \(x86\)\\') {
+    throw "The dotnet host at $dotnetHost is the 32-bit install, which the x64 statistics worker cannot use. Install the x64 .NET 10 runtime (InstallDotNet10 runbook), then run this runbook again. Nothing was changed."
+}
+$runtimes = @(& $dotnetHost --list-runtimes | ForEach-Object { "$_" })
 if ($LASTEXITCODE -ne 0) {
-    throw "dotnet --list-runtimes failed (exit code $LASTEXITCODE): $($runtimes -join ' ') Nothing was changed."
+    throw "dotnet --list-runtimes failed (exit code $LASTEXITCODE) at ${dotnetHost}: $($runtimes -join ' ') Nothing was changed."
 }
-$netCore10 = @($runtimes | Where-Object { $_ -match '^Microsoft\.NETCore\.App 10\.' })
+# A release runtime, 10.<minor>.<patch> with no prerelease suffix: a release build of the worker
+# does not roll forward onto a preview runtime by default.
+$netCore10 = @($runtimes | Where-Object { $_ -match '^Microsoft\.NETCore\.App 10\.\d+\.\d+ ' })
 if ($netCore10.Count -eq 0) {
-    throw "The .NET 10 runtime (Microsoft.NETCore.App 10.x) is not installed; dotnet lists: $($runtimes -join '; '). Run the InstallDotNet10 runbook first. Nothing was changed."
+    throw "No x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x) is installed at ${dotnetHost}; it lists: $($runtimes -join '; '). Run the InstallDotNet10 runbook first. Nothing was changed."
 }
-Write-Host "Found $($netCore10[0])"
+Write-Host "Found $($netCore10[0]) at $dotnetHost"
 
 # 4. The legacy line. Its executable is CallLogger.exe; the new worker's line starts StartCallLogger.bat.
 $services = Find-Section $lines $servicesSection
 if ($null -eq $services) {
     throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
 }
-$legacyLines = @()
-for ($i = $services.Start + 1; $i -le $services.End; $i++) {
-    $text = $lines[$i].Text
-    if (-not (Test-ActiveLine $text)) { continue }
-    $executable = Get-LeafName ($text.Split(',')[0])
-    if ([string]::Equals($executable, $legacyExecutable, [StringComparison]::OrdinalIgnoreCase)) { $legacyLines += $i }
-}
+$legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
 if ($legacyLines.Count -eq 0) {
-    Write-Host "No active $legacyExecutable line in [$servicesSection] of ${infFile}: the legacy CallLogger is already retired. Nothing to do."
+    Write-Host "No active $legacyExecutable line in [$servicesSection] of ${infFile}: the legacy CallLogger is already retired."
+    $stale = @(Get-LegacyEntries $ServicesManagerPath)
+    if ($stale.Count -eq 0) {
+        Write-Host 'The Control Program does not list it either. Nothing to do.'
+        return
+    }
+    # The line is commented out but the Control Program has not re-read the INF, for example after
+    # an earlier run whose reload was not completed. A reload is all that is needed.
+    Write-Host "The Control Program still lists it ($($stale.Count) entry/entries), so its service list is reloaded."
+    if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
+        Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is unchanged by this run.'
+        Write-Host "The Control Program no longer lists $legacyExecutable. Nothing else to do."
+    }
     return
 }
 foreach ($i in $legacyLines) { Write-Host "Legacy line in [$servicesSection]: $($lines[$i].Text)" }
 
+# 5. The new worker must not be active yet. The Control Program stops a service by its window title,
+#    which both entries share, so a Stop for legacy could close the new worker instead.
+$newExecutable = 'StartCallLogger.bat'
+$newLines = @(Get-ServiceLines $lines $services $newExecutable)
+$newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
+if ($newLines.Count -gt 0 -or $newEntries.Count -gt 0) {
+    throw "The new worker's $newExecutable entry is already active on this server ($($newLines.Count) line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries) while the legacy $legacyExecutable line is still active: the cutover order was not followed. The Control Program stops services by their window title, which both entries share, so this runbook will not stop anything here. Comment the $newExecutable line out in [$servicesSection], reload the services, run this runbook again, then deploy. Nothing was changed."
+}
+
 # --- 1. Stop the legacy CallLogger ----------------------------------------------------------------------
 
-$legacyEntries = Get-LegacyEntries $ServicesManagerPath
+$legacyEntries = @(Get-LegacyEntries $ServicesManagerPath)
 if ($legacyEntries.Count -eq 0) {
     Write-Warning "No service with executable $legacyExecutable is listed under $ServicesManagerPath. The Control Program may not be running. Continuing: the new worker's Global\CallLogger mutex keeps the two from running together."
 }
@@ -662,12 +761,8 @@ elseif (-not $WhatIfPreference) {
 # --- 3. Reload the service list -------------------------------------------------------------------------
 
 if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
-    if (Send-ControlRequest $ControlPanelPath 'ReloadServices' ((Get-Date).AddSeconds($StopTimeoutSeconds))) {
-        Write-Host 'The Control Program reloaded its service list.'
-    }
-    else {
-        Write-Warning "The Control Program did not take the ReloadServices request within $StopTimeoutSeconds seconds. The INF is updated; reload the services by hand."
-    }
+    Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is updated: the legacy line is commented out.'
+    Write-Host "The Control Program reloaded its service list and no longer lists $legacyExecutable."
 }
 
 if ($WhatIfPreference) {
