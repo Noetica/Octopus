@@ -695,6 +695,9 @@ if ($legacyLines.Count -eq 0) {
         Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is unchanged by this run.'
         Write-Host "The Control Program no longer lists $legacyExecutable. Nothing else to do."
     }
+    elseif (-not $WhatIfPreference) {
+        throw "ReloadServices was declined. The INF still has no active legacy line, but the Control Program still lists $legacyExecutable. Run this runbook again before deployment."
+    }
     return
 }
 
@@ -762,6 +765,9 @@ elseif (-not $WhatIfPreference) {
 if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
     Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is updated: the legacy line is commented out.'
     Write-Host "The Control Program reloaded its service list and no longer lists $legacyExecutable."
+}
+elseif (-not $WhatIfPreference) {
+    throw "ReloadServices was declined. The INF is updated. Run this runbook again to verify retirement before deployment."
 }
 
 if ($WhatIfPreference) {
