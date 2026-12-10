@@ -205,25 +205,18 @@ SELECT CONVERT(bit, CASE WHEN EXISTS (
     }
 }
 
-function Backup-RecyclingTables($Connection) {
+function Backup-RecyclingTables($Connection, $Transaction) {
     $suffix = [DateTime]::UtcNow.ToString('yyyyMMdd_HHmmssfff') + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $transaction = $Connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
-    try {
-        $copies = foreach ($table in 'Phoenix_RuleSet', 'Phoenix_RuleSet_History', 'Phoenix_RecyclingResults') {
-            $backup = "${table}_Backup_$suffix"
-            # Both identifiers are built from fixed table names and a generated suffix.
-            Invoke-TenantSql $Connection $transaction @"
+    $copies = foreach ($table in 'Phoenix_RuleSet', 'Phoenix_RuleSet_History', 'Phoenix_RecyclingResults') {
+        $backup = "${table}_Backup_$suffix"
+        # Both identifiers are built from fixed table names and a generated suffix.
+        Invoke-TenantSql $Connection $transaction @"
 SET NOCOUNT ON;
 SELECT * INTO dbo.[$backup] FROM dbo.[$table];
 SELECT N'dbo.$backup' AS BackupTable, ROWCOUNT_BIG() AS RowsCopied;
 "@
-        }
-        $transaction.Commit()
-        return $copies
     }
-    finally {
-        $transaction.Dispose()
-    }
+    return $copies
 }
 
 function Assert-PlanCanBeApplied($Plan) {
@@ -318,15 +311,16 @@ try {
             return
         }
 
-        foreach ($backup in (Backup-RecyclingTables $connection)) {
-            Write-Host ('Backup: ' + ($backup | ConvertTo-Json -Compress))
-        }
-
         # Re-read under serializable isolation so assignments, rulesets, and drafts stay stable through commit.
         $transaction = $connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
         try {
             $plan = Get-OutcomeUpdatePlan $connection $transaction $outcome
             Assert-PlanCanBeApplied $plan
+            if (!$plan.NeedsCatalogueRow -and !($plan.Matches | Where-Object { $_.Changed -gt 0 })) {
+                Write-Host 'No recycling ruleset or catalogue changes are needed.'
+                return
+            }
+            $backups = Backup-RecyclingTables $connection $transaction
             $applied = Apply-OutcomeUpdate $connection $transaction $plan $outcome
             $transaction.Commit()
         }
@@ -334,6 +328,9 @@ try {
             $transaction.Dispose()
         }
 
+        foreach ($backup in $backups) {
+            Write-Host ('Backup: ' + ($backup | ConvertTo-Json -Compress))
+        }
         foreach ($ruleset in $applied.Rulesets) {
             Write-Host ('Updated ruleset: ' + ($ruleset | ConvertTo-Json -Compress))
         }
