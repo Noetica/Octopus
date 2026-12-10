@@ -51,7 +51,8 @@
     The registry key the Control Program takes requests from. Defaults to the live key.
 
 .PARAMETER DotnetPath
-    The dotnet host asked for its runtime list. Defaults to dotnet on the PATH.
+    The dotnet host asked for its runtime list. Defaults to dotnet on the PATH, falling back to
+    the one under Program Files when a tentacle started before the install has no PATH entry yet.
 
 .PARAMETER StopTimeoutSeconds
     How long to wait for the Control Program to take the Stop request and report the legacy
@@ -556,11 +557,17 @@ if ($tenantName -match '[^\x00-\x7F]') {
 Write-Host "[System] TenantName is $tenantName."
 
 # 3. The .NET 10 runtime. The InstallDotNet10 runbook installs it; this only confirms it is there.
+#    A tentacle started before the install may not have the new PATH yet, so the default also
+#    looks in the install folder.
 $dotnet = Get-Command $DotnetPath -ErrorAction SilentlyContinue
+if ($null -eq $dotnet -and $DotnetPath -eq 'dotnet') {
+    $installed = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
+    if (Test-Path -LiteralPath $installed -PathType Leaf) { $dotnet = Get-Command $installed }
+}
 if ($null -eq $dotnet) {
     throw "dotnet was not found ($DotnetPath), so the .NET 10 runtime the new statistics worker needs is not installed. Run the InstallDotNet10 runbook first. Nothing was changed."
 }
-$runtimes = @(& $dotnet.Source --list-runtimes 2>&1 | ForEach-Object { "$_" })
+$runtimes = @(& $dotnet.Source --list-runtimes | ForEach-Object { "$_" })
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet --list-runtimes failed (exit code $LASTEXITCODE): $($runtimes -join ' ') Nothing was changed."
 }
@@ -602,13 +609,25 @@ foreach ($entry in $legacyEntries) {
     }
     if ($PSCmdlet.ShouldProcess($label, 'Stop through the Control Program')) {
         $deadline = (Get-Date).AddSeconds($StopTimeoutSeconds)
-        if (-not (Send-ControlRequest $ControlPanelPath "Stop:$($entry.Id)" $deadline)) {
+        try {
+            $taken = Send-ControlRequest $ControlPanelPath "Stop:$($entry.Id)" $deadline
+        }
+        catch {
+            throw "Could not send the Stop request for $label through ${ControlPanelPath}: $(Get-ExceptionText $_) The INF is unchanged."
+        }
+        if (-not $taken) {
             throw "The Control Program did not take the Stop request for $label within $StopTimeoutSeconds seconds. The INF is unchanged."
         }
         if (-not (Wait-ForStopped $ServicesManagerPath $entry.Id $deadline)) {
             throw "$label did not report Stopped within $StopTimeoutSeconds seconds. The INF is unchanged."
         }
         Write-Host "$label is Stopped."
+    }
+    elseif (-not $WhatIfPreference) {
+        # Declined at a -Confirm prompt. Commenting the line out while legacy still runs would leave
+        # the Control Program unable to stop or restart it, so stop here.
+        Write-Host 'Stopping the legacy CallLogger was declined. Stopped before changing the INF.'
+        return
     }
 }
 
