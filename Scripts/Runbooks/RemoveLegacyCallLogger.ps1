@@ -615,19 +615,18 @@ Write-Host "[System] TenantName is $tenantName."
 #    runbook installs the runtime; this only confirms it is there.
 function Resolve-DotnetHost([string]$Explicit) {
     if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
-    $candidates = @()
     foreach ($name in @('DOTNET_ROOT_X64', 'DOTNET_ROOT')) {
         $root = [Environment]::GetEnvironmentVariable($name)
-        if (-not [string]::IsNullOrWhiteSpace($root)) { $candidates += (Join-Path $root 'dotnet.exe') }
+        if ($root -and (Test-Path -LiteralPath $root -PathType Container)) { return (Join-Path $root 'dotnet.exe') }
     }
     try {
-        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry32)
         try {
             $key = $hive.OpenSubKey('SOFTWARE\dotnet\Setup\InstalledVersions\x64')
             if ($null -ne $key) {
                 try {
                     $location = [string]$key.GetValue('InstallLocation')
-                    if (-not [string]::IsNullOrWhiteSpace($location)) { $candidates += (Join-Path $location 'dotnet.exe') }
+                    if (-not [string]::IsNullOrWhiteSpace($location)) { return (Join-Path $location 'dotnet.exe') }
                 }
                 finally { $key.Close() }
             }
@@ -637,11 +636,7 @@ function Resolve-DotnetHost([string]$Explicit) {
     catch { }
     $programFiles = [Environment]::GetEnvironmentVariable('ProgramW6432')
     if ([string]::IsNullOrWhiteSpace($programFiles)) { $programFiles = $env:ProgramFiles }
-    $candidates += (Join-Path $programFiles 'dotnet\dotnet.exe')
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-    }
-    return $null
+    return (Join-Path $programFiles 'dotnet\dotnet.exe')
 }
 
 $dotnetHost = Resolve-DotnetHost $DotnetPath
