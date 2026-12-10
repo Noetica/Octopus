@@ -122,15 +122,17 @@ function Add-OutcomeToRuleset([string]$OriginalXml, [string]$Outcome) {
         if ($null -ne $children) {
             foreach ($child in $children.Elements('Condition')) { $pending.Push($child) }
         }
-        if ($condition.Element('Type').Value -cne 'LastOutcomeWas' -or
-            ([string]$condition.Element('Is').Value).Trim() -ine 'True') {
+        $type = $condition.Element('Type').Value
+        if ($type -cnotin @('LastOutcomeWas', 'LastOutcomeWasNot')) {
             continue
         }
+        $positive = [bool]::Parse($condition.Element('Is').Value) -and $type -ceq 'LastOutcomeWas'
+        $attributeName = if ($positive) { 'outcome' } else { 'outcomeNot' }
 
         $attributes = $condition.Element('Attributes')
         if ($null -eq $attributes) { continue }
         foreach ($attribute in $attributes.Elements('Attribute')) {
-            if ($attribute.Element('Name').Value -cne 'outcome') { continue }
+            if ($attribute.Element('Name').Value -cne $attributeName) { continue }
             $values = $attribute.Element('ValueList')
             if ($null -eq $values) { continue }
             $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
