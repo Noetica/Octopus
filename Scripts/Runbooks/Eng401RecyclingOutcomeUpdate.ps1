@@ -201,7 +201,7 @@ SELECT CONVERT(bit, CASE WHEN EXISTS (
         Counts = $assignments.Counts
         Matches = $matches
         Blocked = $blocked
-        NeedsCatalogueRow = $matches.Count -gt 0 -and !$registered.Registered
+        NeedsCatalogueRow = !$registered.Registered
     }
 }
 
@@ -235,7 +235,7 @@ function Assert-PlanCanBeApplied($Plan) {
 }
 
 function Apply-OutcomeUpdate($Connection, $Transaction, $Plan, [string]$Outcome) {
-    $results = foreach ($edit in $Plan.Matches | Where-Object { $_.Changed -gt 0 }) {
+    $results = @(foreach ($edit in $Plan.Matches | Where-Object { $_.Changed -gt 0 }) {
         $version = Invoke-TenantSql $Connection $Transaction @'
 SET NOCOUNT ON;
 DECLARE @Version int;
@@ -253,7 +253,7 @@ VALUES (@RulesetId, @Version, @Name, @Xml,
 SELECT @Version AS VersionNumber;
 '@ @{'@RulesetId' = [int]$edit.Id; '@Name' = [string]$edit.Name; '@Xml' = $edit.Xml }
         [pscustomobject]@{ RulesetId = $edit.Id; ConditionsChanged = $edit.Changed; HistoryVersion = $version.VersionNumber }
-    }
+    })
 
     $catalogueRows = 0
     if ($Plan.NeedsCatalogueRow) {
@@ -271,7 +271,7 @@ SELECT @@ROWCOUNT AS RowsInserted;
         $catalogueRows = $catalogue.RowsInserted
     }
 
-    return @{ Rulesets = @($results); CatalogueRowsInserted = $catalogueRows }
+    return @{ Rulesets = $results; CatalogueRowsInserted = $catalogueRows }
 }
 
 $octopus = Get-Variable -Name OctopusParameters -ValueOnly -ErrorAction SilentlyContinue
