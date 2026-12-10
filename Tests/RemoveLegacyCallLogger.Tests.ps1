@@ -47,7 +47,7 @@ $runtime8 = 'Microsoft.NETCore.App 8.0.22 [C:\Program Files\dotnet\shared\Micros
 function New-Site {
     # A temp folder with synthesys.inf holding $InfBytes and a fake dotnet that lists $Runtimes, plus
     # registry keys under HKCU holding $Services (id -> value) and an empty ControlPanel key.
-    param([byte[]]$InfBytes, [hashtable]$Services, [string[]]$Runtimes, [switch]$NoServicesKey, [string]$DotnetFolder = '')
+    param([byte[]]$InfBytes, [hashtable]$Services, [string[]]$Runtimes, [switch]$NoServicesKey, [string]$DotnetFolder = '', [string]$Architecture = 'x64')
     if ($null -eq $Services) { $Services = @{ $legacyId = $legacyValue; $otherId = $otherValue } }
     if ($null -eq $Runtimes) { $Runtimes = @($runtime8, $runtime10) }
     $id = [guid]::NewGuid().ToString('N')
@@ -61,7 +61,8 @@ function New-Site {
         New-Item -ItemType Directory -Path $dotnetDir -Force | Out-Null
     }
     $dotnet = Join-Path $dotnetDir 'dotnet.cmd'
-    $cmd = @('@echo off') + @($Runtimes | ForEach-Object { "echo $_" })
+    $cmd = @('@echo off', 'if "%1"=="--info" goto info') + @($Runtimes | ForEach-Object { "echo $_" })
+    $cmd += @('exit /b 0', ':info', 'echo Host:', 'echo   Version: 10.0.1', "echo   Architecture: $Architecture")
     [System.IO.File]::WriteAllLines($dotnet, [string[]]$cmd, [System.Text.Encoding]::ASCII)
     $key = "$registryRoot\$id"
     $control = "$key\ControlPanel"
@@ -285,9 +286,9 @@ $r = Invoke-Runbook $site
 Check 'Preview runtime only: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*release .NET 10 runtime*') "$($r.Error)"
 Check 'Preview runtime only: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
-$site = New-Site $typical -DotnetFolder 'Program Files (x86)\dotnet'
+$site = New-Site $typical -DotnetFolder 'custom-dotnet' -Architecture 'x86'
 $r = Invoke-Runbook $site
-Check '32-bit host: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*32-bit*') "$($r.Error)"
+Check '32-bit host: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*x64 host*') "$($r.Error)"
 Check '32-bit host: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 $site = New-Site $typical

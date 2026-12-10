@@ -65,8 +65,8 @@
 .PARAMETER DotnetPath
     The dotnet host asked for its runtime list. By default the runbook resolves the x64 install the
     worker's apphost will use (DOTNET_ROOT, the registered x64 install location, then
-    Program Files\dotnet), never the PATH. Set it only to test the runbook against another host; a
-    host under Program Files (x86) is refused.
+    Program Files\dotnet), never the PATH. Set it only to test the runbook against another host; the
+    host must report x64.
 
 .PARAMETER StopTimeoutSeconds
     How long to wait for the Control Program to take the Stop request and report the legacy
@@ -646,8 +646,9 @@ if ($null -eq $dotnetHost) {
 if (-not (Test-Path -LiteralPath $dotnetHost -PathType Leaf)) {
     throw "dotnet was not found at $dotnetHost. Nothing was changed."
 }
-if ($dotnetHost -match '\\Program Files \(x86\)\\') {
-    throw "The dotnet host at $dotnetHost is the 32-bit install, which the x64 statistics worker cannot use. Install the x64 .NET 10 runtime (InstallDotNet10 runbook), then run this runbook again. Nothing was changed."
+$hostInfo = @(& $dotnetHost --info) -join "`n"
+if ($hostInfo -notmatch '(?m)^Host:\s*\n[ \t]+Version:[^\n]*\n[ \t]+Architecture:[ \t]+x64[ \t\r]*$') {
+    throw "dotnet at $dotnetHost did not report an x64 host. Install the x64 .NET 10 runtime (InstallDotNet10 runbook), then run this runbook again. Nothing was changed."
 }
 $runtimes = @(& $dotnetHost --list-runtimes | ForEach-Object { "$_" })
 if ($LASTEXITCODE -ne 0) {
