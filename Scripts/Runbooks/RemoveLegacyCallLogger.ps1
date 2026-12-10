@@ -24,6 +24,11 @@
       - [System Services] has an active line whose executable is CallLogger.exe. If it has none, the
         legacy CallLogger is already retired: the runbook says so and changes nothing, except that a
         legacy entry the Control Program still lists is reloaded away.
+      - No CallLogger process is left running once the Control Program has stopped legacy. Every
+        CallLogger, legacy or new, holds the Global\CallLogger mutex for its lifetime, so a mutex
+        still held after the stop, or on a retired tenant whose new worker is not active, means a
+        legacy process the Control Program does not list: the runbook fails and says so rather than
+        comment the line out under a running legacy.
       - The new worker's StartCallLogger.bat entry is not already active, in the INF or in the
         Control Program. If it is, the cutover order was not followed. The Control Program stops a
         service by its window title, which both entries share, so the runbook refuses rather than
@@ -46,6 +51,8 @@
          no longer lists the legacy entry. If that does not happen in time the runbook fails, with
          the INF already updated: reload the services by hand and run it again.
 
+    Declining a step at a -Confirm prompt fails the run, so a caller that acts on the result cannot
+    take a declined cutover for a finished one; -WhatIf still previews every step and succeeds.
     Running it again on a retired tenant changes nothing. Rollback (stop the new worker, comment its
     line out, uncomment the legacy line, reload, start) is documented in the nub_svc_calllogger
     README.
@@ -67,6 +74,10 @@
     worker's apphost will use (DOTNET_ROOT, the registered x64 install location, then
     Program Files\dotnet), never the PATH. Set it only to test the runbook against another host; the
     host must report x64.
+
+.PARAMETER MutexName
+    The named mutex every CallLogger holds while it runs. Defaults to Global\CallLogger; the tests
+    pass a Local\ name they hold themselves.
 
 .PARAMETER StopTimeoutSeconds
     How long to wait for the Control Program to take the Stop request and report the legacy
@@ -95,6 +106,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$DotnetPath,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$MutexName = 'Global\CallLogger',
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 3600)]
@@ -504,7 +519,9 @@ function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadlin
         finally { $key.Dispose() }
     }
     else {
-        New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
+        # -Confirm:$false: the step was already confirmed through ShouldProcess; under -Confirm this
+        # cmdlet would otherwise prompt again and read the operator's next answer as its own.
+        New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force -Confirm:$false | Out-Null
     }
     Write-Host "Request sent to the Control Program: $Request"
     while ((Get-Date) -lt $Deadline) {
@@ -540,6 +557,32 @@ function Invoke-ServiceReload([datetime]$Deadline, [string]$InfState) {
         }
         Start-Sleep -Milliseconds 500
     }
+}
+
+function Test-CallLoggerRunning {
+    # Every CallLogger, legacy or new, creates the named mutex at start-up and holds it until it
+    # exits, so the mutex can be opened exactly while one runs. A mutex that exists but cannot be
+    # opened (another account owns it) still means a running CallLogger.
+    $mutex = $null
+    try {
+        if ([System.Threading.Mutex]::TryOpenExisting($MutexName, [ref]$mutex)) {
+            $mutex.Dispose()
+            return $true
+        }
+        return $false
+    }
+    catch [System.UnauthorizedAccessException] {
+        return $true
+    }
+}
+
+function Wait-ForCallLoggerExit([datetime]$Deadline) {
+    # $true once no CallLogger holds the mutex, before the deadline.
+    while (Test-CallLoggerRunning) {
+        if ((Get-Date) -ge $Deadline) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+    return $true
 }
 
 # --- Read the INF -----------------------------------------------------------------------------------
@@ -704,10 +747,18 @@ if ($null -eq $services) {
     throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
 }
 $legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
+$newExecutable = 'StartCallLogger.bat'
+$newLines = @(Get-ServiceLines $lines $services $newExecutable)
+$newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
 if ($legacyLines.Count -eq 0) {
     Write-Host "No active $legacyExecutable line in [$servicesSection] of ${infFile}: the legacy CallLogger is already retired."
     $stale = @(Get-LegacyEntries $ServicesManagerPath)
     if ($stale.Count -eq 0) {
+        # With the new worker active, a held mutex is the new worker: the normal state after cutover.
+        # With no new entry, a held mutex is a legacy process the Control Program does not list.
+        if ($newLines.Count -eq 0 -and $newEntries.Count -eq 0 -and (Test-CallLoggerRunning)) {
+            throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no CallLogger and the new worker's $newExecutable entry is not active: a legacy CallLogger is running outside the Control Program. Stop that process by hand (it is CallLogger.exe under the Synthesys server folder), then run this runbook again. Nothing was changed."
+        }
         Write-Host 'The Control Program does not list it either. Nothing to do.'
         return
     }
@@ -716,9 +767,6 @@ foreach ($i in $legacyLines) { Write-Host "Legacy line in [$servicesSection]: $(
 
 # 5. The new worker must not be active yet. The Control Program stops a service by its window title,
 #    which both entries share, so a Stop for legacy could close the new worker instead.
-$newExecutable = 'StartCallLogger.bat'
-$newLines = @(Get-ServiceLines $lines $services $newExecutable)
-$newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
 if ($newLines.Count -gt 0 -or $newEntries.Count -gt 0) {
     throw "The new worker's $newExecutable entry is already active on this server ($($newLines.Count) line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries) while the legacy $legacyExecutable entry still needs retiring: the cutover order was not followed. The Control Program stops services by their window title, which both entries share, so this runbook will not stop anything here. Comment the $newExecutable line out in [$servicesSection], reload the services, run this runbook again, then deploy. Nothing was changed."
 }
@@ -728,8 +776,13 @@ if ($legacyLines.Count -eq 0) {
     # an earlier run whose reload was not completed. A reload is all that is needed.
     Write-Host "The Control Program still lists it ($($stale.Count) entry/entries), so its service list is reloaded."
     if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
-        Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is unchanged by this run.'
-        Write-Host "The Control Program no longer lists $legacyExecutable. Nothing else to do."
+        $deadline = (Get-Date).AddSeconds($StopTimeoutSeconds)
+        Invoke-ServiceReload -Deadline $deadline -InfState 'The INF is unchanged by this run.'
+        # The Control Program stops the entry it drops; the process itself must have let go too.
+        if (-not (Wait-ForCallLoggerExit $deadline)) {
+            throw "The Control Program no longer lists $legacyExecutable, but a CallLogger process still holds the $MutexName mutex and the new worker's $newExecutable entry is not active: the legacy CallLogger is still running. Stop that process by hand, then run this runbook again. The INF is unchanged by this run."
+        }
+        Write-Host "The Control Program no longer lists $legacyExecutable and no CallLogger is running. Nothing else to do."
     }
     elseif (-not $WhatIfPreference) {
         throw "ReloadServices was declined. The INF still has no active legacy line, but the Control Program still lists $legacyExecutable. Run this runbook again before deployment."
@@ -767,10 +820,19 @@ foreach ($entry in $legacyEntries) {
     }
     elseif (-not $WhatIfPreference) {
         # Declined at a -Confirm prompt. Commenting the line out while legacy still runs would leave
-        # the Control Program unable to stop or restart it, so stop here.
-        Write-Host 'Stopping the legacy CallLogger was declined. Stopped before changing the INF.'
-        return
+        # the Control Program unable to stop or restart it, so fail here.
+        throw 'Stopping the legacy CallLogger was declined. The INF is unchanged and nothing was retired.'
     }
+}
+
+# The Control Program's Stopped state covers the entries it manages; the mutex covers a legacy
+# process it does not list, or one still shutting down. Under -WhatIf the stop was only previewed,
+# so legacy is expected to be running and the wait is skipped.
+if ($WhatIfPreference) {
+    if (Test-CallLoggerRunning) { Write-Host "WhatIf: a CallLogger process holds the $MutexName mutex (the legacy CallLogger is running); the stop above would end it." }
+}
+elseif (-not (Wait-ForCallLoggerExit ((Get-Date).AddSeconds($StopTimeoutSeconds)))) {
+    throw "A CallLogger process still holds the $MutexName mutex after the stop, and the new worker's $newExecutable entry is not active, so the legacy CallLogger is still running (the Control Program may not list it). Stop that process by hand, then run this runbook again. The INF is unchanged."
 }
 
 # --- 2. Comment the legacy line out ---------------------------------------------------------------------
@@ -792,8 +854,7 @@ if ($PSCmdlet.ShouldProcess($infFile, "Comment out the $legacyExecutable line in
     Write-Host "Commented out in ${infFile}: $($legacyLines.Count) $legacyExecutable line(s) in [$servicesSection]."
 }
 elseif (-not $WhatIfPreference) {
-    Write-Host 'The INF update was declined. The legacy line is still active, so the Control Program starts the legacy CallLogger again on its next reload or restart.'
-    return
+    throw 'The INF update was declined. The legacy CallLogger is stopped but its line is still active, so the Control Program starts it again on its next reload or restart. Nothing was retired.'
 }
 
 # --- 3. Reload the service list -------------------------------------------------------------------------

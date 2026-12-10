@@ -7,7 +7,8 @@
     dotnet, and against its own registry keys under HKCU, never the live C:\Synthesys or the HKLM
     keys. A background job stands in for the Control Program: it takes requests from the ControlPanel
     key, marks a stopped service Stopped in the ServicesManager key, drops the legacy entry on a
-    reload, and logs each request it took. The identical copy of Write-InfFileSafely is checked by
+    reload, holds the CallLogger mutex (a Local\ name per site) while legacy "runs", and logs each
+    request it took. The identical copy of Write-InfFileSafely is checked by
     Tests\Write-InfFileSafely.Tests.ps1.
 
         powershell -NoProfile -File .\Tests\RemoveLegacyCallLogger.Tests.ps1
@@ -82,6 +83,7 @@ function New-Site {
         Control  = $control
         Services = $servicesKey
         Log      = Join-Path $dir 'requests.log'
+        Mutex    = "Local\NoeticaTest-CallLogger-$id"
     }
 }
 
@@ -113,9 +115,13 @@ function Start-FakeControlProgram {
     # entry on a reload, as the real Control Program does when it re-reads the INF. IgnoreStop never
     # takes a Stop request. TakeButNoStop takes it without changing the status. NoReload never takes
     # ReloadServices. ReloadKeepsLegacy takes the reload but keeps the legacy entry listed.
-    param($Site, [string]$Behaviour = 'Normal')
-    return Start-Job -ArgumentList $Site.Services, $Site.Control, $Site.Log, $Behaviour, 60 -ScriptBlock {
-        param($services, $control, $log, $behaviour, $seconds)
+    # Mutex: UntilStop holds the site's CallLogger mutex, as a running legacy does, and lets go when
+    # it takes a Stop or drops the legacy entry on a reload; Forever never lets go; None never holds it.
+    param($Site, [string]$Behaviour = 'Normal', [string]$Mutex = 'UntilStop')
+    return Start-Job -ArgumentList $Site.Services, $Site.Control, $Site.Log, $Behaviour, 60, $Site.Mutex, $Mutex -ScriptBlock {
+        param($services, $control, $log, $behaviour, $seconds, $mutexName, $mutexMode)
+        $held = $null
+        if ($mutexMode -ne 'None') { $held = New-Object System.Threading.Mutex($false, $mutexName) }
         $end = (Get-Date).AddSeconds($seconds)
         while ((Get-Date) -lt $end) {
             $item = Get-ItemProperty -LiteralPath $control -Name 'Request' -ErrorAction SilentlyContinue
@@ -132,6 +138,7 @@ function Start-FakeControlProgram {
                             $cut = $value.LastIndexOf(',')
                             Set-ItemProperty -LiteralPath $services -Name $id -Value ($value.Substring(0, $cut + 1) + 'Stopped')
                         }
+                        if ($mutexMode -eq 'UntilStop' -and $null -ne $held) { $held.Dispose(); $held = $null }
                     }
                 }
                 elseif ($request -eq 'ReloadServices') {
@@ -143,6 +150,7 @@ function Start-FakeControlProgram {
                             $fields = ([string]$property.Value).Split(',')
                             if ($fields.Count -ge 5 -and $fields[$fields.Count - 3].Trim() -ieq 'CallLogger.exe') {
                                 Remove-ItemProperty -LiteralPath $services -Name $property.Name
+                                if ($mutexMode -eq 'UntilStop' -and $null -ne $held) { $held.Dispose(); $held = $null }
                             }
                         }
                     }
@@ -154,25 +162,26 @@ function Start-FakeControlProgram {
             }
             Start-Sleep -Milliseconds 100
         }
+        if ($null -ne $held) { $held.Dispose() }
     }
 }
 
 function Invoke-Runbook {
     # Runs the runbook on $Site with a fake Control Program (unless -NoControlProgram). Returns the
     # error, or $null on success, and the warnings.
-    param($Site, [string]$Behaviour = 'Normal', [switch]$WhatIf, [switch]$UseOctopusVariable, [int]$Timeout = 20, [string]$DotnetPath, [switch]$NoControlProgram)
+    param($Site, [string]$Behaviour = 'Normal', [string]$Mutex = 'UntilStop', [switch]$WhatIf, [switch]$UseOctopusVariable, [int]$Timeout = 20, [string]$DotnetPath, [switch]$NoControlProgram)
     if (-not $DotnetPath) { $DotnetPath = $Site.Dotnet }
     $job = $null
-    if (-not $NoControlProgram) { $job = Start-FakeControlProgram $Site $Behaviour }
+    if (-not $NoControlProgram) { $job = Start-FakeControlProgram $Site $Behaviour $Mutex }
     $err = $null
     $warnings = @()
     try {
         if ($UseOctopusVariable) {
             $OctopusParameters = @{ 'Noetica.Inf' = $Site.Inf }
-            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -StopTimeoutSeconds $Timeout -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
+            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -StopTimeoutSeconds $Timeout -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
         }
         else {
-            & $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -StopTimeoutSeconds $Timeout -WhatIf:$WhatIf -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
+            & $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -StopTimeoutSeconds $Timeout -WhatIf:$WhatIf -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
         }
     }
     catch { $err = $_ }
@@ -221,7 +230,7 @@ Remove-Site $site
 #    legacy entry (an earlier reload did not complete), only a reload is requested.
 $site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
 $infTime = (Get-Item -LiteralPath $site.Inf).LastWriteTimeUtc
-$r = Invoke-Runbook $site
+$r = Invoke-Runbook $site -Mutex None
 Check 'Retired: runs without error' ($null -eq $r.Error) "$($r.Error)"
 Check 'Retired: INF not rewritten' ((Get-Item -LiteralPath $site.Inf).LastWriteTimeUtc -eq $infTime -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter))
 Check 'Retired: no request sent' ((Get-Requests $site).Count -eq 0) "$((Get-Requests $site) -join ', ')"
@@ -234,6 +243,24 @@ Remove-Site $site
 $site = New-Site $typicalAfter
 $r = Invoke-Runbook $site -WhatIf
 Check 'Retired, stale entry, WhatIf: nothing requested, entry kept' ($null -eq $r.Error -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $legacyId) -eq $legacyValue) "$($r.Error)"
+Remove-Site $site
+# After cutover the new worker holds the mutex: a no-op. A held mutex with no new entry is an
+# unregistered legacy process: refused.
+$site = New-Site $typicalAfter -Services @{ $newId = $newValue; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, new worker running: no-op' ($null -eq $r.Error -and (Get-Requests $site).Count -eq 0) "$($r.Error)"
+Remove-Site $site
+$site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, unregistered legacy running: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*running outside the Control Program*') "$($r.Error)"
+Remove-Site $site
+$site = New-Site $typicalAfter
+$r = Invoke-Runbook $site -Behaviour Normal -Mutex Forever -Timeout 3
+Check 'Retired, stale entry, process never exits: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*still holds*') "$($r.Error)"
 Remove-Site $site
 
 # 3. InsertMethod: only an unset, blank or BulkClass tenant is cut over. Quotes are stripped as
@@ -365,10 +392,25 @@ Check 'Never Stopped: fails and says the INF is unchanged' ($null -ne $r.Error -
 Check 'Never Stopped: INF unchanged, no reload' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId")
 Remove-Site $site
 
+# 11b. Stopped is reported but the process never lets go of the mutex: the INF is not touched.
+$site = New-Site $typical
+$r = Invoke-Runbook $site -Mutex Forever -Timeout 3
+Check 'Mutex held after Stopped: fails and says the INF is unchanged' ($null -ne $r.Error -and "$($r.Error)" -like '*still holds*' -and "$($r.Error)" -like '*INF is unchanged*') "$($r.Error)"
+Check 'Mutex held after Stopped: INF unchanged, no reload' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId")
+Remove-Site $site
+
 # 12. No ServicesManager key (the Control Program lists nothing): a warning, the line is still
-#     commented out and the reload is still requested.
+#     commented out and the reload is still requested, provided no legacy process is running.
+#     With the mutex held, an unregistered legacy is running: the INF is not touched.
 $site = New-Site $typical -NoServicesKey
-$r = Invoke-Runbook $site
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram -Timeout 3
+$heldByTest.Dispose()
+Check 'No services key, legacy running: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*still holds*') "$($r.Error)"
+Check 'No services key, legacy running: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical -NoServicesKey
+$r = Invoke-Runbook $site -Mutex None
 Check 'No services key: runs with a warning' ($null -eq $r.Error -and $r.Warnings.Count -eq 1 -and $r.Warnings[0] -like '*Control Program may not be running*') "error: $($r.Error); warnings: $($r.Warnings -join ' | ')"
 Check 'No services key: line commented out, ReloadServices requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and ((Get-Requests $site) -join '|') -eq 'ReloadServices')
 Remove-Site $site
@@ -376,7 +418,7 @@ Remove-Site $site
 # 13. The legacy entry already reads Stopped: no Stop request, the rest as usual.
 $stoppedValue = $legacyValue.Substring(0, $legacyValue.LastIndexOf(',') + 1) + 'Stopped'
 $site = New-Site $typical -Services @{ $legacyId = $stoppedValue; $otherId = $otherValue }
-$r = Invoke-Runbook $site
+$r = Invoke-Runbook $site -Mutex None
 Check 'Already Stopped: runs without error' ($null -eq $r.Error) "$($r.Error)"
 Check 'Already Stopped: no Stop request, line commented out, reload requested, entry gone' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and ((Get-Requests $site) -join '|') -eq 'ReloadServices' -and $null -eq (Get-ServiceValue $site $legacyId))
 Remove-Site $site
@@ -418,6 +460,29 @@ try { $r = Invoke-Runbook $site }
 finally { Remove-PSBreakpoint -Breakpoint $breakpoint }
 Check 'Concurrent change: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*Another process changed the INF*') "$($r.Error)"
 Check 'Concurrent change: the other change is kept, no reload' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $changed) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId" -and (Get-OtherFiles $site).Count -eq 0)
+Remove-Site $site
+
+# 18. Declining a step at a -Confirm prompt fails the run. The child reads its prompt answers from
+#     redirected input, one line per prompt, in step order: Stop, INF, Reload.
+function Invoke-Child {
+    param($Site, [string[]]$Answers)
+    $exe = (Get-Process -Id $PID).Path
+    # Windows PowerShell turns the child's stderr into a terminating error under Stop; the exit code
+    # and output are what this test reads.
+    $ErrorActionPreference = 'Continue'
+    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -StopTimeoutSeconds 20 -Confirm 2>&1 }
+    finally { $ErrorActionPreference = 'Stop' }
+    return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = @($output | ForEach-Object { "$_" }) }
+}
+$site = New-Site $typical
+$r = Invoke-Child $site @('N')
+Check 'Confirm, Stop declined: non-zero exit, INF unchanged, nothing requested' ($r.ExitCode -ne 0 -and (($r.Output -join ' ') -like '*declined*') -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0) "exit $($r.ExitCode): $($r.Output -join ' | ')"
+Remove-Site $site
+$site = New-Site $typical
+$job = Start-FakeControlProgram $site 'Normal' 'UntilStop'
+try { $r = Invoke-Child $site @('Y', 'N') }
+finally { Stop-Job -Job $job; Remove-Job -Job $job -Force }
+Check 'Confirm, INF edit declined: non-zero exit, legacy Stopped, INF unchanged' ($r.ExitCode -ne 0 -and (($r.Output -join ' ') -like '*declined*') -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId") "exit $($r.ExitCode): $($r.Output -join ' | ')"
 Remove-Site $site
 
 if (Test-Path -Path $registryRoot) {
