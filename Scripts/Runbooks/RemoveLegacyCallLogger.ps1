@@ -390,7 +390,12 @@ function Get-SectionValue($Lines, $Section, [string]$Key) {
     $keyPattern = '^[ \t]*' + [regex]::Escape($Key) + '[ \t]*=(.*)$'
     for ($i = $Section.Start + 1; $i -le $Section.End; $i++) {
         if ((Test-ActiveLine $Lines[$i].Text) -and $Lines[$i].Text -match $keyPattern) {
-            return $matches[1].Trim([char[]]" `t")
+            $value = $matches[1].Trim([char[]]" `t")
+            # Windows GetPrivateProfileString removes one matching pair of enclosing quotes.
+            if ($value.Length -ge 2 -and $value[0] -in '"', "'" -and $value[0] -eq $value[-1]) {
+                return $value.Substring(1, $value.Length - 2)
+            }
+            return $value
         }
     }
     return $null
@@ -538,10 +543,10 @@ if ($position -lt $body.Length) {
 $insertMethod = $null
 $callLoggerSection = Find-Section $lines 'CallLogger'
 if ($null -ne $callLoggerSection) { $insertMethod = Get-SectionValue $lines $callLoggerSection 'InsertMethod' }
-if (-not [string]::IsNullOrWhiteSpace($insertMethod) -and -not [string]::Equals($insertMethod, 'BulkClass', [StringComparison]::OrdinalIgnoreCase)) {
+if (-not [string]::IsNullOrEmpty($insertMethod) -and -not [string]::Equals($insertMethod, 'BulkClass', [StringComparison]::OrdinalIgnoreCase)) {
     throw "[CallLogger] InsertMethod is '$insertMethod' in $infFile. The new statistics worker ports only BulkClass and refuses to start on any other value, so this tenant keeps the legacy CallLogger. Nothing was changed."
 }
-if ([string]::IsNullOrWhiteSpace($insertMethod)) { Write-Host '[CallLogger] InsertMethod is unset: BulkClass, the default.' }
+if ([string]::IsNullOrEmpty($insertMethod)) { Write-Host '[CallLogger] InsertMethod is unset: BulkClass, the default.' }
 else { Write-Host "[CallLogger] InsertMethod is $insertMethod." }
 
 # 2. The new worker's PhUtilDotNetCore refuses to start without a plain-ASCII TenantName (ENG-1133).
