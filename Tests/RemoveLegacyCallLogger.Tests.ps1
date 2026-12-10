@@ -383,15 +383,23 @@ foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, 
     Remove-Site $site
 }
 
-# 7. The legacy executable given with a folder, in a file with LF endings, a Windows-1252 byte, a
-#    header comment and no final newline: only that line changes.
-$in = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services] ; services', $LF,
+# 7. The legacy executable given with a folder, in a file with LF endings, a Windows-1252 byte and
+#    no final newline: only that line changes.
+$in = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,
     '  C:\Synthesys\bin\CallLogger.exe , CallLogger , Populates the table , 40', $LF, $historyLine)
-$expected = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services] ; services', $LF,
+$expected = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,
     ';  C:\Synthesys\bin\CallLogger.exe , CallLogger , Populates the table , 40', $LF, $historyLine)
 $site = New-Site $in
 $r = Invoke-Runbook $site
 Assert-Bytes 'Folder path, LF endings and ANSI byte: only the legacy line is commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Remove-Site $site
+
+# 7b. A header with text after it is refused: the deploy's registration script would not find it.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services] ; services', $CRLF, $legacyLine, $CRLF)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'Header with trailing text: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*header*line of its own*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Header with trailing text: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 
 # 8. A UTF-8 BOM is kept and none is added.

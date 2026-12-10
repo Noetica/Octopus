@@ -29,6 +29,9 @@
         still held after the stop, or on a retired tenant whose new worker is not active, means a
         legacy process the Control Program does not list: the runbook fails and says so rather than
         comment the line out under a running legacy.
+      - The [System Services] header is on a line of its own. The deploy's registration script only
+        recognises it that way; retiring legacy on an INF it cannot register into would leave no
+        logger, so a header with trailing text is refused.
       - No server-specific [<server> System Services] section of the INF, which the Control Program
         also loads on the machine it names, holds an active CallLogger line of either kind. This
         runbook edits only [System Services], so such a line is refused with the section named.
@@ -757,6 +760,12 @@ $services = Find-Section $lines $servicesSection
 if ($null -eq $services) {
     throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
 }
+# The deploy's registration script (add-api-to-synthesys-inf.ps1) recognises the header only on a
+# line of its own. Retiring legacy on an INF it cannot register into would leave no logger, so a
+# header with anything after it is refused here, before anything is stopped.
+if ($lines[$services.Start].Text -notmatch '^[ 	]*\[System Services\][ 	]*$') {
+    throw "The [$servicesSection] header in $infFile has text after it ('$($lines[$services.Start].Text.Trim())'). The deploy's registration script only recognises that header on a line of its own, so the new worker could not be registered after retirement. Put the header on a line of its own, then run this runbook again. Nothing was changed."
+}
 $legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
 $newExecutable = 'StartCallLogger.bat'
 $newLines = @(Get-ServiceLines $lines $services $newExecutable)
@@ -865,7 +874,10 @@ if ($WhatIfPreference) {
             Write-Host "WhatIf: a CallLogger process holds the $MutexName mutex (the legacy CallLogger is running); the stop above would end it."
         }
         else {
-            Write-Warning "WhatIf: a CallLogger process holds the $MutexName mutex, and the Control Program lists no entry to stop. The real run would fail at this point until that legacy process is stopped by hand."
+            # The real run fails here, so the preview ends here too rather than go on to preview
+            # the INF edit and reload and then report every check as passed.
+            Write-Warning "WhatIf: a CallLogger process holds the $MutexName mutex, and the Control Program lists no entry to stop. The real run would fail at this point until that legacy process is stopped by hand. Preview stopped at this outstanding prerequisite; nothing was changed."
+            return
         }
     }
 }
