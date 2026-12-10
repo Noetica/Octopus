@@ -675,14 +675,6 @@ if ($legacyLines.Count -eq 0) {
         Write-Host 'The Control Program does not list it either. Nothing to do.'
         return
     }
-    # The line is commented out but the Control Program has not re-read the INF, for example after
-    # an earlier run whose reload was not completed. A reload is all that is needed.
-    Write-Host "The Control Program still lists it ($($stale.Count) entry/entries), so its service list is reloaded."
-    if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
-        Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is unchanged by this run.'
-        Write-Host "The Control Program no longer lists $legacyExecutable. Nothing else to do."
-    }
-    return
 }
 foreach ($i in $legacyLines) { Write-Host "Legacy line in [$servicesSection]: $($lines[$i].Text)" }
 
@@ -692,7 +684,18 @@ $newExecutable = 'StartCallLogger.bat'
 $newLines = @(Get-ServiceLines $lines $services $newExecutable)
 $newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
 if ($newLines.Count -gt 0 -or $newEntries.Count -gt 0) {
-    throw "The new worker's $newExecutable entry is already active on this server ($($newLines.Count) line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries) while the legacy $legacyExecutable line is still active: the cutover order was not followed. The Control Program stops services by their window title, which both entries share, so this runbook will not stop anything here. Comment the $newExecutable line out in [$servicesSection], reload the services, run this runbook again, then deploy. Nothing was changed."
+    throw "The new worker's $newExecutable entry is already active on this server ($($newLines.Count) line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries) while the legacy $legacyExecutable entry still needs retiring: the cutover order was not followed. The Control Program stops services by their window title, which both entries share, so this runbook will not stop anything here. Comment the $newExecutable line out in [$servicesSection], reload the services, run this runbook again, then deploy. Nothing was changed."
+}
+
+if ($legacyLines.Count -eq 0) {
+    # The line is commented out but the Control Program has not re-read the INF, for example after
+    # an earlier run whose reload was not completed. A reload is all that is needed.
+    Write-Host "The Control Program still lists it ($($stale.Count) entry/entries), so its service list is reloaded."
+    if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
+        Invoke-ServiceReload -Deadline ((Get-Date).AddSeconds($StopTimeoutSeconds)) -InfState 'The INF is unchanged by this run.'
+        Write-Host "The Control Program no longer lists $legacyExecutable. Nothing else to do."
+    }
+    return
 }
 
 # --- 1. Stop the legacy CallLogger ----------------------------------------------------------------------
