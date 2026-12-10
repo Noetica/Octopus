@@ -427,15 +427,37 @@ function Get-SectionValue($Lines, $Section, [string]$Key) {
 
 # --- Control Program helpers ----------------------------------------------------------------------
 
+function Open-ControlProgramKey([string]$Path, [bool]$Writable = $false) {
+    # The Control Program opens its HKLM keys with KEY_WOW64_64KEY even when the caller is 32-bit.
+    $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try { return $hive.OpenSubKey($Path.Substring('HKLM:\'.Length), $Writable) }
+    finally { $hive.Dispose() }
+}
+
 function Get-ServiceEntries([string]$Path) {
     # The Control Program keeps one registry value per service, named by the service's id, holding
     # Name,Description,Executable,Priority,Running. A description may hold commas, so the executable
     # is the third field from the end. A key that does not exist lists nothing.
     $entries = @()
-    if (-not (Test-Path -LiteralPath $Path)) { return $entries }
-    $item = Get-ItemProperty -LiteralPath $Path
-    foreach ($property in $item.PSObject.Properties) {
-        if (@('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider') -contains $property.Name) { continue }
+    $values = [ordered]@{}
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path
+        if ($null -eq $key) { return $entries }
+        try {
+            foreach ($name in $key.GetValueNames()) { $values[$name] = $key.GetValue($name) }
+        }
+        finally { $key.Dispose() }
+    }
+    else {
+        if (-not (Test-Path -LiteralPath $Path)) { return $entries }
+        $item = Get-ItemProperty -LiteralPath $Path
+        foreach ($property in $item.PSObject.Properties) {
+            if ($property.Name -notin @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) {
+                $values[$property.Name] = $property.Value
+            }
+        }
+    }
+    foreach ($property in $values.GetEnumerator()) {
         $value = [string]$property.Value
         $fields = $value.Split(',')
         if ($fields.Count -lt 5) { continue }
@@ -460,6 +482,12 @@ function Get-LegacyEntries([string]$Path) {
 }
 
 function Test-RequestPending([string]$Path) {
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path
+        if ($null -eq $key) { return $false }
+        try { return ($null -ne $key.GetValue('Request')) }
+        finally { $key.Dispose() }
+    }
     return ($null -ne (Get-ItemProperty -LiteralPath $Path -Name 'Request' -ErrorAction SilentlyContinue))
 }
 
@@ -469,7 +497,15 @@ function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadlin
     # was taken before the deadline.
     while ((Test-RequestPending $Path) -and (Get-Date) -lt $Deadline) { Start-Sleep -Milliseconds 500 }
     if (Test-RequestPending $Path) { return $false }
-    New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path $true
+        if ($null -eq $key) { throw "Control Program registry key '$Path' does not exist." }
+        try { $key.SetValue('Request', $Request, [Microsoft.Win32.RegistryValueKind]::String) }
+        finally { $key.Dispose() }
+    }
+    else {
+        New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
+    }
     Write-Host "Request sent to the Control Program: $Request"
     while ((Get-Date) -lt $Deadline) {
         if (-not (Test-RequestPending $Path)) { return $true }
