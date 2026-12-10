@@ -665,4 +665,9 @@ if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
     }
 }
 
-Write-Host 'The legacy CallLogger is retired on this server. Deploy nub_svc_calllogger next.'
+if ($WhatIfPreference) {
+    Write-Host 'WhatIf: every check passed; the steps above would run. Nothing was changed.'
+}
+else {
+    Write-Host 'The legacy CallLogger is retired on this server. Deploy nub_svc_calllogger next.'
+}
