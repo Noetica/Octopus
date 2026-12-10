@@ -551,7 +551,7 @@ if ($null -ne $systemSection) { $tenantName = Get-SectionValue $lines $systemSec
 if ([string]::IsNullOrWhiteSpace($tenantName)) {
     throw "[System] TenantName is not set in $infFile. The new statistics worker refuses to start without it (ENG-1133), so this tenant would be left with no CallLogger. Set it (the WriteTenantName runbook), then run this runbook again. Nothing was changed."
 }
-if ($tenantName -match '[^\x00-\x7F]') {
+if ($tenantName -match '[^\x20-\x7E]') {
     throw "[System] TenantName in $infFile is not plain ASCII. The new statistics worker refuses to start on it (ENG-1133). Correct it, then run this runbook again. Nothing was changed."
 }
 Write-Host "[System] TenantName is $tenantName."
