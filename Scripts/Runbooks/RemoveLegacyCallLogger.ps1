@@ -1,0 +1,649 @@
+<#
+.SYNOPSIS
+    Retires the legacy CallLogger.exe on a Synthesys server, before the first deploy of the .NET 10
+    CallLogger statistics worker (nub_svc_calllogger, ENG-1212).
+
+.DESCRIPTION
+    On each tenant the order is: the InstallDotNet10 runbook, then this runbook, then the first
+    deploy of nub_svc_calllogger. The deploy adds its own [System Services] line,
+    StartCallLogger.bat,CallLogger,CallLogger,30, and starts it at once. Both lines are named
+    CallLogger, and the Control Program and the deploy scripts tell services apart by name, so the
+    legacy line has to be gone before that first deploy.
+
+    Checks first. If any fails, nothing is changed:
+      - [CallLogger] InsertMethod is unset, blank or BulkClass. The new worker ports only BulkClass
+        and refuses to start on any other value, so a tenant set to BulkFiles or InsertStatement
+        keeps the legacy CallLogger: the runbook stops and names the value it found.
+      - [System] TenantName is set, non-blank and plain ASCII. The worker's PhUtilDotNetCore refuses
+        to start otherwise (ENG-1133), which would leave the tenant with no CallLogger at all.
+      - The .NET 10 runtime (Microsoft.NETCore.App 10.x) is installed, for the same reason.
+      - [System Services] has an active line whose executable is CallLogger.exe. If it has none, the
+        legacy CallLogger is already retired: the runbook says so and changes nothing.
+
+    Then, in this order:
+      1. Stops the legacy CallLogger through the Control Program: a Stop request for the
+         ServicesManager entry whose executable is CallLogger.exe, never by name, because the new
+         worker's entry is also named CallLogger (its executable is StartCallLogger.bat). Waits until
+         the entry reads Stopped. No such entry is a warning, not a stop: the Control Program may not
+         be running, and the worker's Global\CallLogger mutex keeps the two from running together in
+         any case.
+      2. Comments the legacy line out with ';'. The INF is changed the same way as
+         Write-OctopusVariablesToInf.ps1 changes it (DEF-323): every other line keeps its exact bytes
+         and its own line ending, a byte order mark is kept, and the file is replaced through a staged
+         copy (Write-InfFileSafely), never written in place. If the INF changed on disk after it was
+         read, the runbook stops and keeps that change.
+      3. Asks the Control Program to reload its service list (ReloadServices).
+
+    Running it again on a retired tenant changes nothing. Rollback (stop the new worker, comment its
+    line out, uncomment the legacy line, reload, start) is documented in the nub_svc_calllogger
+    README.
+
+.PARAMETER InfPath
+    The INF to update, taken literally, so [ and ] in the path are not wildcards. Defaults to the
+    Octopus variable Noetica.Inf, which may be a wildcard matching exactly one file, as in
+    AddTalkdeskBranding.ps1; or to C:\Synthesys\Etc\synthesys.inf when that is not set.
+
+.PARAMETER ServicesManagerPath
+    The registry key the Control Program lists its services in. Defaults to the live key; the tests
+    point it at a key under HKCU.
+
+.PARAMETER ControlPanelPath
+    The registry key the Control Program takes requests from. Defaults to the live key.
+
+.PARAMETER DotnetPath
+    The dotnet host asked for its runtime list. Defaults to dotnet on the PATH.
+
+.PARAMETER StopTimeoutSeconds
+    How long to wait for the Control Program to take the Stop request and report the legacy
+    CallLogger as Stopped, and again for it to take the reload request. Defaults to 90.
+
+.EXAMPLE
+    .\RemoveLegacyCallLogger.ps1
+
+.EXAMPLE
+    .\RemoveLegacyCallLogger.ps1 -WhatIf
+    Runs every check and shows what would be stopped, commented out and reloaded, without changing
+    anything.
+#>
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$InfPath,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$ServicesManagerPath = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ServicesManager',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$ControlPanelPath = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ControlPanel',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$DotnetPath = 'dotnet',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(1, 3600)]
+    [int]$StopTimeoutSeconds = 90
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Write-InfFileSafely {
+    # Replaces the INF at $Path with $Bytes, never writing the INF in place (DEF-323).
+    # Every runbook that edits the INF carries an identical copy of this function, so each stays
+    # self-contained; Tests\Write-InfFileSafely.Tests.ps1 lists the copies and checks they match.
+    #
+    #   1. Refuse a read-only INF, or one with more than one name (hard link): replacing one name
+    #      would leave the others with the old settings.
+    #   2. Create an empty staging file next to the INF, give it the INF's own access rules, then
+    #      write the new content into it.
+    #   3. Swap it in with File.Replace, keeping the old INF as a backup file. Retry while the INF
+    #      and the staging file are both intact, for example when a virus scanner holds one open.
+    #      Just before each attempt, including the first, the INF must read back with the bytes the
+    #      new content was built from (-ExpectedBytes, or the INF as read here): stop if another
+    #      process changed it, rather than undo that change, and never replace an INF unread. Only
+    #      the moment between that check and File.Replace is unguarded; this is accepted risk.
+    #   4. On success, delete the backup; it holds the old INF, which may include passwords.
+    #   5. On failure, decide from the disk: report the INF unchanged only if it still holds its
+    #      original bytes; restore it from the backup if Windows left it missing; otherwise keep
+    #      the backup and the new content and report both paths.
+    #
+    # -ExpectedBytes is the INF as the caller read it to build $Bytes. Pass it, so a change made
+    # after that read is not undone. Without it, the INF as read here is used.
+    # -ReplaceAction is for tests only. It defaults to [System.IO.File]::Replace.
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [byte[]]$Bytes,
+
+        [AllowEmptyCollection()]
+        [byte[]]$ExpectedBytes,
+
+        [scriptblock]$ReplaceAction = { param($Source, $Destination, $Backup) [System.IO.File]::Replace($Source, $Destination, $Backup) }
+    )
+
+    $onWindows = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
+
+    function Get-ExceptionMessage($ErrorRecord) {
+        $e = $ErrorRecord.Exception
+        if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+        return $e.Message
+    }
+
+    function Test-HoldsBytes([string]$File, [byte[]]$Expected) {
+        # True only if $File exists, can be read, and holds exactly $Expected.
+        if (-not [System.IO.File]::Exists($File)) { return $false }
+        try { $actual = [System.IO.File]::ReadAllBytes($File) } catch { return $false }
+        return ([Convert]::ToBase64String($actual) -ceq [Convert]::ToBase64String($Expected))
+    }
+
+    $changedText = 'Another process changed the INF after this run read it, so it was not replaced. The INF keeps that change and has none of this run''s. Run again.'
+
+    $original = [System.IO.File]::ReadAllBytes($Path)
+    if ($PSBoundParameters.ContainsKey('ExpectedBytes')) {
+        if ([Convert]::ToBase64String($original) -cne [Convert]::ToBase64String($ExpectedBytes)) {
+            throw "Could not replace INF file ${Path}: $changedText"
+        }
+        $original = $ExpectedBytes
+    }
+
+    if ((New-Object System.IO.FileInfo($Path)).IsReadOnly) {
+        throw "INF file is read-only: $Path. Nothing was written."
+    }
+
+    # 1. Hard links. If they cannot be counted, stop: the update might silently miss a name.
+    try {
+        if ($onWindows) {
+            if (-not ('Noetica.Def323.InfFileLinks' -as [type])) {
+                Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace Noetica.Def323 {
+    public static class InfFileLinks {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ByHandleFileInformation {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
+        public static uint GetLinkCount(string path) {
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                ByHandleFileInformation info;
+                if (!GetFileInformationByHandle(stream.SafeFileHandle, out info)) {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+                return info.NumberOfLinks;
+            }
+        }
+    }
+}
+'@
+            }
+            $links = [Noetica.Def323.InfFileLinks]::GetLinkCount($Path)
+        }
+        else {
+            $links = [int](& stat '-c' '%h' "$Path")
+            if ($LASTEXITCODE -ne 0) { throw "stat exited with code $LASTEXITCODE" }
+        }
+    }
+    catch {
+        throw "Could not check whether INF file $Path has other names (hard links): $(Get-ExceptionMessage $_) Nothing was written."
+    }
+    if ($links -gt 1) {
+        throw "INF file $Path has $links names (hard links). Replacing it would leave the other names with the old settings. Nothing was written."
+    }
+
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    $name = [System.IO.Path]::GetFileName($Path)
+    $id = [guid]::NewGuid().ToString('N')
+    $staging = [System.IO.Path]::Combine($directory, ".$name.$id.tmp")
+    $backup = [System.IO.Path]::Combine($directory, ".$name.$id.bak")
+
+    # 2. Stage: create the file empty, give it the INF's access rules, then write the content.
+    try {
+        (New-Object System.IO.FileStream($staging, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)).Dispose()
+        if ($onWindows) {
+            # Copy only the access rules (DACL); the staging file keeps its own owner. .NET is used
+            # rather than Get-Acl/Set-Acl, whose module can fail to load in a mixed-edition session.
+            $access = [System.Security.AccessControl.AccessControlSections]::Access
+            $stagingSecurity = New-Object System.Security.AccessControl.FileSecurity
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                $rules = [System.IO.FileSystemAclExtensions]::GetAccessControl((New-Object System.IO.FileInfo($Path)), $access).GetSecurityDescriptorSddlForm($access)
+                $stagingSecurity.SetSecurityDescriptorSddlForm($rules, $access)
+                [System.IO.FileSystemAclExtensions]::SetAccessControl((New-Object System.IO.FileInfo($staging)), $stagingSecurity)
+            }
+            else {
+                $rules = [System.IO.File]::GetAccessControl($Path, $access).GetSecurityDescriptorSddlForm($access)
+                $stagingSecurity.SetSecurityDescriptorSddlForm($rules, $access)
+                [System.IO.File]::SetAccessControl($staging, $stagingSecurity)
+            }
+        }
+        else {
+            [System.IO.File]::SetUnixFileMode($staging, [System.IO.File]::GetUnixFileMode($Path))
+        }
+        [System.IO.File]::WriteAllBytes($staging, $Bytes)
+    }
+    catch {
+        $reason = Get-ExceptionMessage $_
+        if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+        throw "Could not stage the new content next to INF file ${Path}: $reason The INF is unchanged."
+    }
+
+    # 3. Replace, keeping a backup. Retry only while nothing has moved.
+    $failure = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if ($attempt -gt 1) { Start-Sleep -Milliseconds (200 * ($attempt - 1)) }
+        # Just before each attempt, including the first, the INF must still hold the bytes the new
+        # content was built from. Another process may have written it since, and replacing it would
+        # undo that change. An INF that cannot be read (held open) is not replaced: the next attempt
+        # checks again. Only the moment between this check and the replace is unguarded.
+        # The read shares only Read: while it reads, no other process can write, rename, replace or
+        # delete the INF, so the bytes checked are the bytes at $Path, whole, not a file swapped out
+        # or partly rewritten mid-read. A virus scanner that only reads the INF does not block it. A
+        # process that holds the INF open for writing does: the next attempt checks again.
+        $earlier = if ($null -ne $failure) { "$(Get-ExceptionMessage $failure) " } else { '' }
+        $current = $null
+        try {
+            $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            try {
+                $reader = New-Object System.IO.MemoryStream
+                $stream.CopyTo($reader)
+                $current = $reader.ToArray()
+            }
+            finally { $stream.Dispose() }
+        }
+        catch { }
+        if ($null -eq $current) {
+            if ($attempt -lt 5) { continue }
+            if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+            throw "Could not replace INF file ${Path}: ${earlier}The INF could not be read to confirm that no other process had changed it, so it was not replaced. The INF has none of this run's changes. Run again."
+        }
+        if ([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
+            if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+            throw "Could not replace INF file ${Path}: ${earlier}$changedText"
+        }
+        try {
+            & $ReplaceAction $staging $Path $backup
+            $failure = $null
+            break
+        }
+        catch {
+            $failure = $_
+            $cause = $_.Exception
+            if ($cause -is [System.Management.Automation.MethodInvocationException] -and $cause.InnerException) { $cause = $cause.InnerException }
+            $intact = [System.IO.File]::Exists($staging) -and (Test-HoldsBytes $Path $original)
+            if (-not $intact -or $cause -isnot [System.IO.IOException] -or $attempt -ge 5) { break }
+            # The INF still holds its original bytes, so a backup made by this attempt is a spare copy.
+            if ([System.IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    # 4. Success.
+    if ($null -eq $failure) {
+        if ([System.IO.File]::Exists($backup)) {
+            try {
+                [System.IO.File]::Delete($backup)
+            }
+            catch {
+                Write-Warning "INF file $Path was updated, but its backup could not be deleted: $backup. It holds the previous INF, which may include passwords. Delete it by hand."
+            }
+        }
+        return
+    }
+
+    # 5. Failure: decide from the disk.
+    $reason = Get-ExceptionMessage $failure
+    if (Test-HoldsBytes $Path $original) {
+        if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+        if ([System.IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+        throw "Could not replace INF file ${Path}: $reason The INF is unchanged."
+    }
+    if (-not [System.IO.File]::Exists($Path) -and (Test-HoldsBytes $backup $original)) {
+        $restoreError = $null
+        try {
+            [System.IO.File]::Move($backup, $Path)
+        }
+        catch {
+            $restoreError = Get-ExceptionMessage $_
+        }
+        if ($null -eq $restoreError) {
+            if ([System.IO.File]::Exists($staging)) { Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue }
+            throw "Could not replace INF file ${Path}: $reason The INF was restored from its backup and is unchanged."
+        }
+        $reason = "$reason Restoring the backup also failed: $restoreError"
+    }
+    $kept = @()
+    if ([System.IO.File]::Exists($backup)) { $kept += "the previous INF is at $backup" }
+    if ([System.IO.File]::Exists($staging)) { $kept += "the new content is at $staging" }
+    if ($kept.Count -eq 0) { $kept += 'neither the backup nor the new content was found' }
+    throw "Could not replace INF file ${Path}: $reason The INF could not be restored: $($kept -join '; '). Restore $Path by hand."
+}
+
+function Get-ExceptionText($ErrorRecord) {
+    $e = $ErrorRecord.Exception
+    if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+    return $e.Message
+}
+
+$legacyExecutable = 'CallLogger.exe'
+$servicesSection = 'System Services'
+
+# Patterns use [ \t], not \s: in the Latin-1 text \s would also match bytes 85 and A0, which are
+# other characters in Windows-1252. Everything matched here is ASCII, so this is exact.
+# A header is the name up to the first ]. Text after it, such as "; site A", does not stop the
+# line being a header, as in AddTalkdeskBranding.ps1.
+$headerPattern = '^[ \t]*\[([^\]]*)\]'
+
+# --- INF helpers ---------------------------------------------------------------------------------
+
+function Get-LeafName([string]$Text) {
+    # The file name of an executable field, with or without a folder, trimmed.
+    $trimmed = $Text.Trim([char[]]" `t")
+    $cut = $trimmed.LastIndexOfAny([char[]]'\/')
+    if ($cut -ge 0) { return $trimmed.Substring($cut + 1) }
+    return $trimmed
+}
+
+function Test-ActiveLine([string]$Text) {
+    # A line that is neither blank nor a ; comment.
+    return ($Text -notmatch '^[ \t]*$') -and ($Text -notmatch '^[ \t]*;')
+}
+
+function Find-Section($Lines, [string]$Name) {
+    # The first section with that name: its header index and the index of its last line, or $null.
+    $start = -1
+    $end = $Lines.Count - 1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i].Text -match $headerPattern) {
+            if ($start -lt 0) {
+                $sectionName = $matches[1].Trim([char[]]" `t")
+                if ([string]::Equals($sectionName, $Name, [StringComparison]::OrdinalIgnoreCase)) { $start = $i }
+            }
+            else {
+                $end = $i - 1
+                break
+            }
+        }
+    }
+    if ($start -lt 0) { return $null }
+    return [PSCustomObject]@{ Start = $start; End = $end }
+}
+
+function Get-SectionValue($Lines, $Section, [string]$Key) {
+    # The value of the first active Key= line in the section, trimmed; $null when there is none.
+    $keyPattern = '^[ \t]*' + [regex]::Escape($Key) + '[ \t]*=(.*)$'
+    for ($i = $Section.Start + 1; $i -le $Section.End; $i++) {
+        if ((Test-ActiveLine $Lines[$i].Text) -and $Lines[$i].Text -match $keyPattern) {
+            return $matches[1].Trim([char[]]" `t")
+        }
+    }
+    return $null
+}
+
+# --- Control Program helpers ----------------------------------------------------------------------
+
+function Get-ServiceEntries([string]$Path) {
+    # The Control Program keeps one registry value per service, named by the service's id, holding
+    # Name,Description,Executable,Priority,Running. A description may hold commas, so the executable
+    # is the third field from the end. A key that does not exist lists nothing.
+    $entries = @()
+    if (-not (Test-Path -LiteralPath $Path)) { return $entries }
+    $item = Get-ItemProperty -LiteralPath $Path
+    foreach ($property in $item.PSObject.Properties) {
+        if (@('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider') -contains $property.Name) { continue }
+        $value = [string]$property.Value
+        $fields = $value.Split(',')
+        if ($fields.Count -lt 5) { continue }
+        $entries += [PSCustomObject]@{
+            Id         = $property.Name
+            Name       = $fields[0].Trim()
+            Executable = $fields[$fields.Count - 3].Trim()
+            Status     = $fields[$fields.Count - 1].Trim()
+        }
+    }
+    return $entries
+}
+
+function Get-LegacyEntries([string]$Path) {
+    return @(Get-ServiceEntries $Path | Where-Object { [string]::Equals((Get-LeafName $_.Executable), $legacyExecutable, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+function Test-RequestPending([string]$Path) {
+    return ($null -ne (Get-ItemProperty -LiteralPath $Path -Name 'Request' -ErrorAction SilentlyContinue))
+}
+
+function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadline) {
+    # Writes a request for the Control Program once any earlier one has been taken, then waits until
+    # the Control Program deletes it, which is how it signals that it took the request. $true when it
+    # was taken before the deadline.
+    while ((Test-RequestPending $Path) -and (Get-Date) -lt $Deadline) { Start-Sleep -Milliseconds 500 }
+    if (Test-RequestPending $Path) { return $false }
+    New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
+    Write-Host "Request sent to the Control Program: $Request"
+    while ((Get-Date) -lt $Deadline) {
+        if (-not (Test-RequestPending $Path)) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Wait-ForStopped([string]$Path, [string]$Id, [datetime]$Deadline) {
+    # $true once the entry reads Stopped, or has gone, before the deadline.
+    while ($true) {
+        $entry = Get-ServiceEntries $Path | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+        if ($null -eq $entry -or [string]::Equals($entry.Status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ((Get-Date) -ge $Deadline) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# --- Read the INF -----------------------------------------------------------------------------------
+
+# An explicit or default path is literal. Only Noetica.Inf may be a wildcard.
+$infPathIsWildcard = $false
+if ([string]::IsNullOrWhiteSpace($InfPath)) {
+    if ($null -ne $OctopusParameters -and -not [string]::IsNullOrWhiteSpace($OctopusParameters['Noetica.Inf'])) {
+        $InfPath = $OctopusParameters['Noetica.Inf']
+        $infPathIsWildcard = $true
+    }
+    else {
+        $InfPath = 'C:\Synthesys\Etc\synthesys.inf'
+    }
+}
+
+if ($infPathIsWildcard) {
+    $resolvedInf = @(Resolve-Path -Path $InfPath -ErrorAction SilentlyContinue | Where-Object { $_.Provider.Name -eq 'FileSystem' })
+}
+else {
+    $resolvedInf = @(Resolve-Path -LiteralPath $InfPath -ErrorAction SilentlyContinue | Where-Object { $_.Provider.Name -eq 'FileSystem' })
+}
+if ($resolvedInf.Count -ne 1) {
+    throw "INF path '$InfPath' matches $($resolvedInf.Count) files. It must match exactly one. Nothing was changed."
+}
+$infFile = $resolvedInf[0].ProviderPath
+if (-not (Test-Path -LiteralPath $infFile -PathType Leaf)) {
+    throw "INF path '$InfPath' is not a file. Nothing was changed."
+}
+
+# A .NET exception does not stop a script under every error preference, so I/O errors are rethrown.
+try {
+    $fileBytes = [System.IO.File]::ReadAllBytes($infFile)
+}
+catch {
+    throw "Could not read INF file ${infFile}: $(Get-ExceptionText $_) Nothing was changed."
+}
+
+# Hold the file as Latin-1 text, which maps each byte to one character and back unchanged, so every
+# line this script does not touch keeps its exact bytes. A UTF-16 or UTF-32 file is decoded as itself
+# and its BOM restored. A UTF-8 BOM is kept aside. Check four-byte BOMs before UTF-16 (DEF-323).
+$prefix = [BitConverter]::ToString($fileBytes, 0, [Math]::Min(4, $fileBytes.Length))
+$codePage = switch -Wildcard ($prefix) {
+    'FF-FE-00-00' { 12000; break }
+    '00-00-FE-FF' { 12001; break }
+    'EF-BB-BF*'   { 65001; break }
+    'FF-FE*'      { 1200; break }
+    'FE-FF*'      { 1201; break }
+}
+$carrier = [System.Text.Encoding]::GetEncoding(28591)
+$preamble = [byte[]]@()
+if ($codePage -eq 65001) {
+    $preamble = [byte[]](0xEF, 0xBB, 0xBF)
+}
+elseif ($codePage) {
+    $carrier = [System.Text.Encoding]::GetEncoding($codePage, [System.Text.EncoderFallback]::ExceptionFallback, [System.Text.DecoderFallback]::ExceptionFallback)
+    $preamble = $carrier.GetPreamble()
+}
+# Single-byte and UTF-8 INF text never holds a NUL byte. One means UTF-16 or UTF-32 without a
+# BOM, which would be read as Latin-1 and have single-byte lines spliced into it.
+if ((-not $codePage -or $codePage -eq 65001) -and [System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
+    throw "INF file ${infFile} holds NUL bytes: it looks like UTF-16 or UTF-32 without a byte order mark. Nothing was changed."
+}
+try {
+    $body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
+}
+catch {
+    throw "INF file ${infFile} is not valid $($carrier.WebName). Nothing was changed."
+}
+
+# Split into lines, keeping each line's own ending. A final empty piece with no ending is not a line.
+$lines = New-Object System.Collections.ArrayList
+$position = 0
+foreach ($match in [regex]::Matches($body, "\r\n|\n|\r")) {
+    [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position, $match.Index - $position); Ending = $match.Value })
+    $position = $match.Index + $match.Length
+}
+if ($position -lt $body.Length) {
+    [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position); Ending = '' })
+}
+
+# --- Checks: nothing is changed if one fails ----------------------------------------------------------
+
+# 1. Only a BulkClass tenant is cut over. Legacy treats an unset or blank value as BulkClass.
+$insertMethod = $null
+$callLoggerSection = Find-Section $lines 'CallLogger'
+if ($null -ne $callLoggerSection) { $insertMethod = Get-SectionValue $lines $callLoggerSection 'InsertMethod' }
+if (-not [string]::IsNullOrWhiteSpace($insertMethod) -and -not [string]::Equals($insertMethod, 'BulkClass', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "[CallLogger] InsertMethod is '$insertMethod' in $infFile. The new statistics worker ports only BulkClass and refuses to start on any other value, so this tenant keeps the legacy CallLogger. Nothing was changed."
+}
+if ([string]::IsNullOrWhiteSpace($insertMethod)) { Write-Host '[CallLogger] InsertMethod is unset: BulkClass, the default.' }
+else { Write-Host "[CallLogger] InsertMethod is $insertMethod." }
+
+# 2. The new worker's PhUtilDotNetCore refuses to start without a plain-ASCII TenantName (ENG-1133).
+$tenantName = $null
+$systemSection = Find-Section $lines 'System'
+if ($null -ne $systemSection) { $tenantName = Get-SectionValue $lines $systemSection 'TenantName' }
+if ([string]::IsNullOrWhiteSpace($tenantName)) {
+    throw "[System] TenantName is not set in $infFile. The new statistics worker refuses to start without it (ENG-1133), so this tenant would be left with no CallLogger. Set it (the WriteTenantName runbook), then run this runbook again. Nothing was changed."
+}
+if ($tenantName -match '[^\x00-\x7F]') {
+    throw "[System] TenantName in $infFile is not plain ASCII. The new statistics worker refuses to start on it (ENG-1133). Correct it, then run this runbook again. Nothing was changed."
+}
+Write-Host "[System] TenantName is $tenantName."
+
+# 3. The .NET 10 runtime. The InstallDotNet10 runbook installs it; this only confirms it is there.
+$dotnet = Get-Command $DotnetPath -ErrorAction SilentlyContinue
+if ($null -eq $dotnet) {
+    throw "dotnet was not found ($DotnetPath), so the .NET 10 runtime the new statistics worker needs is not installed. Run the InstallDotNet10 runbook first. Nothing was changed."
+}
+$runtimes = @(& $dotnet.Source --list-runtimes 2>&1 | ForEach-Object { "$_" })
+if ($LASTEXITCODE -ne 0) {
+    throw "dotnet --list-runtimes failed (exit code $LASTEXITCODE): $($runtimes -join ' ') Nothing was changed."
+}
+$netCore10 = @($runtimes | Where-Object { $_ -match '^Microsoft\.NETCore\.App 10\.' })
+if ($netCore10.Count -eq 0) {
+    throw "The .NET 10 runtime (Microsoft.NETCore.App 10.x) is not installed; dotnet lists: $($runtimes -join '; '). Run the InstallDotNet10 runbook first. Nothing was changed."
+}
+Write-Host "Found $($netCore10[0])"
+
+# 4. The legacy line. Its executable is CallLogger.exe; the new worker's line starts StartCallLogger.bat.
+$services = Find-Section $lines $servicesSection
+if ($null -eq $services) {
+    throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
+}
+$legacyLines = @()
+for ($i = $services.Start + 1; $i -le $services.End; $i++) {
+    $text = $lines[$i].Text
+    if (-not (Test-ActiveLine $text)) { continue }
+    $executable = Get-LeafName ($text.Split(',')[0])
+    if ([string]::Equals($executable, $legacyExecutable, [StringComparison]::OrdinalIgnoreCase)) { $legacyLines += $i }
+}
+if ($legacyLines.Count -eq 0) {
+    Write-Host "No active $legacyExecutable line in [$servicesSection] of ${infFile}: the legacy CallLogger is already retired. Nothing to do."
+    return
+}
+foreach ($i in $legacyLines) { Write-Host "Legacy line in [$servicesSection]: $($lines[$i].Text)" }
+
+# --- 1. Stop the legacy CallLogger ----------------------------------------------------------------------
+
+$legacyEntries = Get-LegacyEntries $ServicesManagerPath
+if ($legacyEntries.Count -eq 0) {
+    Write-Warning "No service with executable $legacyExecutable is listed under $ServicesManagerPath. The Control Program may not be running. Continuing: the new worker's Global\CallLogger mutex keeps the two from running together."
+}
+foreach ($entry in $legacyEntries) {
+    $label = "$($entry.Name) ($($entry.Executable), id $($entry.Id))"
+    if ([string]::Equals($entry.Status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "$label is already Stopped."
+        continue
+    }
+    if ($PSCmdlet.ShouldProcess($label, 'Stop through the Control Program')) {
+        $deadline = (Get-Date).AddSeconds($StopTimeoutSeconds)
+        if (-not (Send-ControlRequest $ControlPanelPath "Stop:$($entry.Id)" $deadline)) {
+            throw "The Control Program did not take the Stop request for $label within $StopTimeoutSeconds seconds. The INF is unchanged."
+        }
+        if (-not (Wait-ForStopped $ServicesManagerPath $entry.Id $deadline)) {
+            throw "$label did not report Stopped within $StopTimeoutSeconds seconds. The INF is unchanged."
+        }
+        Write-Host "$label is Stopped."
+    }
+}
+
+# --- 2. Comment the legacy line out ---------------------------------------------------------------------
+
+foreach ($i in $legacyLines) { $lines[$i].Text = ';' + $lines[$i].Text }
+$builder = New-Object System.Text.StringBuilder
+foreach ($line in $lines) {
+    [void]$builder.Append($line.Text).Append($line.Ending)
+}
+$outputBytes = [byte[]]($preamble + $carrier.GetBytes($builder.ToString()))
+
+if ($PSCmdlet.ShouldProcess($infFile, "Comment out the $legacyExecutable line in [$servicesSection]")) {
+    # Never write the live INF in place: a write that failed partway would truncate it.
+    # Write-InfFileSafely stages the content next to it and swaps it in, or stops with an error
+    # that says whether the INF is unchanged (DEF-323). -ExpectedBytes makes it check, just before
+    # each replace attempt, that the INF still holds the bytes read above, so a change another step
+    # made in between is kept rather than undone.
+    Write-InfFileSafely -Path $infFile -Bytes $outputBytes -ExpectedBytes $fileBytes
+    Write-Host "Commented out in ${infFile}: $($legacyLines.Count) $legacyExecutable line(s) in [$servicesSection]."
+}
+elseif (-not $WhatIfPreference) {
+    Write-Host 'The INF update was declined. The legacy line is still active, so the Control Program starts the legacy CallLogger again on its next reload or restart.'
+    return
+}
+
+# --- 3. Reload the service list -------------------------------------------------------------------------
+
+if ($PSCmdlet.ShouldProcess('Control Program', 'ReloadServices')) {
+    if (Send-ControlRequest $ControlPanelPath 'ReloadServices' ((Get-Date).AddSeconds($StopTimeoutSeconds))) {
+        Write-Host 'The Control Program reloaded its service list.'
+    }
+    else {
+        Write-Warning "The Control Program did not take the ReloadServices request within $StopTimeoutSeconds seconds. The INF is updated; reload the services by hand."
+    }
+}
+
+Write-Host 'The legacy CallLogger is retired on this server. Deploy nub_svc_calllogger next.'

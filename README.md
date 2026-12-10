@@ -71,6 +71,9 @@ The repository mainly covers:
 - `Scripts/Runbooks/Write-LivePersonDetectionPermitted.ps1`  
   Writes `[Campaign Manager] LivePersonDetectionPermitted` into `synthesys.inf` from the tenant variable `LivePersonDetectionPermitted` (ENG-971). Campaign Manager shows Live Person Detection on a site's lists only when the value is `yes` (any case). A missing or blank variable leaves the existing INF value in effect. To hide the settings on a previously enabled site, set the variable to `no` and run the script. Restart Campaign Manager afterwards; it caches the INF.
 
+- `Scripts/Runbooks/RemoveLegacyCallLogger.ps1`  
+  Retires the legacy `CallLogger.exe` on a tenant VM before the first deploy of the .NET 10 CallLogger statistics worker (`nub_svc_calllogger`, ENG-1212). It refuses, changing nothing, unless `[CallLogger] InsertMethod` is unset or `BulkClass`, `[System] TenantName` is set and plain ASCII, and the .NET 10 runtime is installed (run `InstallDotNet10.ps1` first). It then stops the legacy CallLogger through the Control Program, picking it by its executable because the new worker's entry is also named `CallLogger`, comments its `[System Services]` line out with every other byte of `synthesys.inf` kept (DEF-323), and reloads the services. Re-running it on a retired tenant changes nothing; `-WhatIf` previews the three steps. Order per tenant: runtime, this runbook, then the first `nub_svc_calllogger` deploy. Tests: `Tests/RemoveLegacyCallLogger.Tests.ps1`.
+
 ## Writing Octopus Variables to INF
 
 Use `Scripts/Runbooks/Write-OctopusVariablesToInf.ps1` when you want a generic way to map Octopus variables into INF keys.
