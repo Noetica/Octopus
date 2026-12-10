@@ -7,7 +7,9 @@ Applies the ENG-401 recycling outcome update to this tenant's database.
 Run this standalone script on the tenant VM in an Octopus runbook Run a Script step.
 Apply is the default. It uses the VM's Synthesys registry connection and backs up all three
 affected tables before writing. Pass -Mode Preview, or set the Octopus variable ENG401.Mode
-to Preview, to report what would change without writing.
+to Preview, to report what would change without writing. After Apply, reload the migrated
+rulesets on each receiving Recycling instance, for example by restarting Recycling during
+the cutover. Verify the ruleset IDs in its load log before resuming the affected campaigns.
 
 .EXAMPLE
 .\Eng401RecyclingOutcomeUpdate.ps1
@@ -304,6 +306,7 @@ try {
     }
 
     if ($Mode -eq 'Apply') {
+        Write-Host 'Before resuming campaigns, verify each receiving Recycling instance has reloaded the migrated rulesets.'
         Assert-PlanCanBeApplied $plan
         $changes = @($plan.Matches | Where-Object { $_.Changed -gt 0 })
         if ($changes.Count -eq 0 -and !$plan.NeedsCatalogueRow) {
