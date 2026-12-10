@@ -178,10 +178,10 @@ function Invoke-Runbook {
     try {
         if ($UseOctopusVariable) {
             $OctopusParameters = @{ 'Noetica.Inf' = $Site.Inf }
-            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -StopTimeoutSeconds $Timeout -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
+            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -ServerName 'TESTSRV' -StopTimeoutSeconds $Timeout -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
         }
         else {
-            & $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -StopTimeoutSeconds $Timeout -WhatIf:$WhatIf -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
+            & $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -ServerName 'TESTSRV' -StopTimeoutSeconds $Timeout -WhatIf:$WhatIf -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
         }
     }
     catch { $err = $_ }
@@ -261,6 +261,22 @@ Remove-Site $site
 $site = New-Site $typicalAfter
 $r = Invoke-Runbook $site -Behaviour Normal -Mutex Forever -Timeout 3
 Check 'Retired, stale entry, process never exits: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*still holds*') "$($r.Error)"
+Remove-Site $site
+# A configured but not Running replacement does not prove who holds the mutex: an INF line alone,
+# or a Stopped entry, is refused.
+$stoppedNew = $newValue.Substring(0, $newValue.LastIndexOf(',') + 1) + 'Stopped'
+$site = New-Site $typicalAfter -Services @{ $newId = $stoppedNew; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, new entry Stopped but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*none Running*') "$($r.Error)"
+Remove-Site $site
+$in = New-Inf $systemLines $callLoggerLines @($telephonyLine, $newLine, ";$legacyLine", $historyLine)
+$site = New-Site $in -Services @{ $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, new INF line only but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*none Running*') "$($r.Error)"
 Remove-Site $site
 
 # 3. InsertMethod: only an unset, blank or BulkClass tenant is cut over. Quotes are stripped as
@@ -351,6 +367,22 @@ $r = Invoke-Runbook $site
 Assert-Bytes 'Commented new line (after rollback): legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
+# 6b. A server-specific [<server> System Services] section with a CallLogger line is refused; another
+#     server's section is not this machine's and is ignored.
+foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false })) {
+    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    if ($case.Fails) {
+        Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): refused" ($null -ne $r.Error -and "$($r.Error)" -like "*[[]$($case.Server) System Services[]]*" -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+        Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    }
+    else {
+        Check "Server section ($($case.Server)): another server's section is ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
+    }
+    Remove-Site $site
+}
+
 # 7. The legacy executable given with a folder, in a file with LF endings, a Windows-1252 byte, a
 #    header comment and no final newline: only that line changes.
 $in = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services] ; services', $LF,
@@ -376,6 +408,15 @@ $site = New-Site $typical
 $r = Invoke-Runbook $site -WhatIf
 Check 'WhatIf: runs without error' ($null -eq $r.Error) "$($r.Error)"
 Check 'WhatIf: INF unchanged, nothing requested, legacy still Running' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $legacyId) -eq $legacyValue)
+Remove-Site $site
+
+# 9c. -WhatIf with a running CallLogger and nothing to stop: the preview warns that a manual stop
+#     is needed, instead of claiming the stop above would end it.
+$site = New-Site $typical -NoServicesKey
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram -WhatIf
+$heldByTest.Dispose()
+Check 'WhatIf, mutex held, no entry to stop: warns about the manual stop' ($null -eq $r.Error -and $r.Warnings.Count -ge 1 -and (($r.Warnings -join ' ') -like '*stopped by hand*')) "error: $($r.Error); warnings: $($r.Warnings -join ' | ')"
 Remove-Site $site
 
 # 10. The Control Program never takes the Stop request: the runbook stops before touching the INF.

@@ -29,6 +29,9 @@
         still held after the stop, or on a retired tenant whose new worker is not active, means a
         legacy process the Control Program does not list: the runbook fails and says so rather than
         comment the line out under a running legacy.
+      - No server-specific [<server> System Services] section of the INF, which the Control Program
+        also loads on the machine it names, holds an active CallLogger line of either kind. This
+        runbook edits only [System Services], so such a line is refused with the section named.
       - The new worker's StartCallLogger.bat entry is not already active, in the INF or in the
         Control Program. If it is, the cutover order was not followed. The Control Program stops a
         service by its window title, which both entries share, so the runbook refuses rather than
@@ -75,6 +78,10 @@
     Program Files\dotnet), never the PATH. Set it only to test the runbook against another host; the
     host must report x64.
 
+.PARAMETER ServerName
+    The machine whose [<server> System Services] section the Control Program also loads. Defaults
+    to this computer's name; the tests pass their own.
+
 .PARAMETER MutexName
     The named mutex every CallLogger holds while it runs. Defaults to Global\CallLogger; the tests
     pass a Local\ name they hold themselves.
@@ -106,6 +113,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$DotnetPath,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$ServerName = $env:COMPUTERNAME,
 
     [Parameter(Mandatory = $false)]
     [ValidateNotNullOrEmpty()]
@@ -750,16 +761,34 @@ $legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
 $newExecutable = 'StartCallLogger.bat'
 $newLines = @(Get-ServiceLines $lines $services $newExecutable)
 $newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
+
+# The Control Program also loads [<server> System Services] on the machine it names. This runbook
+# edits only [System Services], so a CallLogger line of either kind there is refused by name.
+$serverSection = Find-Section $lines "$ServerName $servicesSection"
+if ($null -ne $serverSection) {
+    foreach ($executable in @($legacyExecutable, $newExecutable)) {
+        if (@(Get-ServiceLines $lines $serverSection $executable).Count -gt 0) {
+            throw "[$ServerName $servicesSection] in $infFile has an active $executable line. This runbook edits only [$servicesSection], and a server-specific entry would start CallLogger again on the next reload. Comment that line out or move it to [$servicesSection] by hand, reload the services, then run this runbook again. Nothing was changed."
+        }
+    }
+}
+
 if ($legacyLines.Count -eq 0) {
     Write-Host "No active $legacyExecutable line in [$servicesSection] of ${infFile}: the legacy CallLogger is already retired."
     $stale = @(Get-LegacyEntries $ServicesManagerPath)
     if ($stale.Count -eq 0) {
-        # With the new worker active, a held mutex is the new worker: the normal state after cutover.
-        # With no new entry, a held mutex is a legacy process the Control Program does not list.
-        if ($newLines.Count -eq 0 -and $newEntries.Count -eq 0 -and (Test-CallLoggerRunning)) {
-            throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no CallLogger and the new worker's $newExecutable entry is not active: a legacy CallLogger is running outside the Control Program. Stop that process by hand (it is CallLogger.exe under the Synthesys server folder), then run this runbook again. Nothing was changed."
+        if (Test-CallLoggerRunning) {
+            # Only a new-worker entry the Control Program reports Running proves the holder is the
+            # new worker. An INF line alone, or a Stopped entry, does not: after a partial deployment
+            # legacy can still hold the mutex while the replacement exits at start-up.
+            $runningNew = @($newEntries | Where-Object { [string]::Equals($_.Status, 'Running', [StringComparison]::OrdinalIgnoreCase) })
+            if ($runningNew.Count -eq 0) {
+                throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no legacy CallLogger and no Running $newExecutable entry ($($newLines.Count) INF line(s), $($newEntries.Count) entry/entries, none Running): a legacy CallLogger is running outside the Control Program, or the holder cannot be told apart. Check with Get-Process CallLogger | Select-Object Path: stop a legacy one (under the Synthesys server folder) by hand, or start the new worker through the Control Program, then run this runbook again. Nothing was changed."
+            }
+            Write-Host 'The new worker is Running and holds the mutex: the cutover is complete. Nothing to do.'
+            return
         }
-        Write-Host 'The Control Program does not list it either. Nothing to do.'
+        Write-Host 'The Control Program does not list it either, and no CallLogger is running. Nothing to do.'
         return
     }
 }
@@ -796,12 +825,14 @@ $legacyEntries = @(Get-LegacyEntries $ServicesManagerPath)
 if ($legacyEntries.Count -eq 0) {
     Write-Warning "No service with executable $legacyExecutable is listed under $ServicesManagerPath. The Control Program may not be running. Continuing: the new worker's Global\CallLogger mutex keeps the two from running together."
 }
+$stopPreviewed = $false
 foreach ($entry in $legacyEntries) {
     $label = "$($entry.Name) ($($entry.Executable), id $($entry.Id))"
     if ([string]::Equals($entry.Status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "$label is already Stopped."
         continue
     }
+    if ($WhatIfPreference) { $stopPreviewed = $true }
     if ($PSCmdlet.ShouldProcess($label, 'Stop through the Control Program')) {
         $deadline = (Get-Date).AddSeconds($StopTimeoutSeconds)
         try {
@@ -829,7 +860,14 @@ foreach ($entry in $legacyEntries) {
 # process it does not list, or one still shutting down. Under -WhatIf the stop was only previewed,
 # so legacy is expected to be running and the wait is skipped.
 if ($WhatIfPreference) {
-    if (Test-CallLoggerRunning) { Write-Host "WhatIf: a CallLogger process holds the $MutexName mutex (the legacy CallLogger is running); the stop above would end it." }
+    if (Test-CallLoggerRunning) {
+        if ($stopPreviewed) {
+            Write-Host "WhatIf: a CallLogger process holds the $MutexName mutex (the legacy CallLogger is running); the stop above would end it."
+        }
+        else {
+            Write-Warning "WhatIf: a CallLogger process holds the $MutexName mutex, and the Control Program lists no entry to stop. The real run would fail at this point until that legacy process is stopped by hand."
+        }
+    }
 }
 elseif (-not (Wait-ForCallLoggerExit ((Get-Date).AddSeconds($StopTimeoutSeconds)))) {
     throw "A CallLogger process still holds the $MutexName mutex after the stop, and the new worker's $newExecutable entry is not active, so the legacy CallLogger is still running (the Control Program may not list it). Stop that process by hand, then run this runbook again. The INF is unchanged."
