@@ -131,7 +131,10 @@ function Start-FakeControlProgram {
     # StartIgnored: takes the start, leaves the status.  StartStuck: sets Starting.
     # StartingSettlesRunning / StartingSettlesStopped: as Normal, and 1.5 s after the reload every
     # entry that reads Starting settles at Running or Stopped, as a worker coming up (or failing)
-    # on its own would.  NoHeartbeat: never writes TOD.
+    # on its own would.  QueuedStart: as Normal, but right after the reload someone else queues
+    # Start:<id> for the StartCallLogger.bat entry; the fake leaves that request pending for 2 s,
+    # then takes it, marks the entry Starting and lets it settle at Running 1.5 s later.
+    # NoHeartbeat: never writes TOD.
     param($Site, [string]$Behaviour = 'Normal')
     return Start-Job -ArgumentList $Site.Inf, $Site.Services, $Site.Control, $Site.Log, $Behaviour, 90 -ScriptBlock {
         param($inf, $services, $control, $log, $behaviour, $seconds)
@@ -172,8 +175,17 @@ function Start-FakeControlProgram {
         }
         $tick = 0
         $reloadAt = $null
+        $queuedAt = $null
+        $queuedTakenAt = $null
         $end = (Get-Date).AddSeconds($seconds)
         while ((Get-Date) -lt $end) {
+            if ($null -ne $queuedTakenAt -and ((Get-Date) - $queuedTakenAt).TotalMilliseconds -gt 1500) {
+                foreach ($property in (Get-ItemProperty -LiteralPath $services).PSObject.Properties) {
+                    if ($property.Name -like 'PS*') { continue }
+                    $value = [string]$property.Value
+                    if ($value.EndsWith(',Starting')) { Set-ItemProperty -LiteralPath $services -Name $property.Name -Value ($value.Substring(0, $value.LastIndexOf(',') + 1) + 'Running') }
+                }
+            }
             if ($null -ne $reloadAt -and $behaviour -like 'StartingSettles*' -and ((Get-Date) - $reloadAt).TotalMilliseconds -gt 1500) {
                 $settled = if ($behaviour -eq 'StartingSettlesRunning') { 'Running' } else { 'Stopped' }
                 foreach ($property in (Get-ItemProperty -LiteralPath $services).PSObject.Properties) {
@@ -186,6 +198,11 @@ function Start-FakeControlProgram {
             if ($null -ne $item) {
                 $request = [string]$item.Request
                 $take = -not ($behaviour -eq 'NoReload')
+                if ($null -ne $queuedAt -and $null -eq $queuedTakenAt -and $request -like 'Start:*') {
+                    # The queued start stays pending for 2 s, then is taken and leaves the entry Starting.
+                    if (((Get-Date) - $queuedAt).TotalMilliseconds -lt 2000) { $take = $false }
+                    else { $queuedTakenAt = Get-Date }
+                }
                 if ($take) {
                     # The real Control Program deletes the request before it acts on it.
                     Remove-ItemProperty -LiteralPath $control -Name 'Request'
@@ -216,8 +233,18 @@ function Start-FakeControlProgram {
                         if ($null -ne $entry -and $behaviour -ne 'StartIgnored') {
                             $value = [string]$entry.$id
                             $cut = $value.LastIndexOf(',')
-                            $status = if ($behaviour -eq 'StartStuck') { 'Starting' } else { 'Running' }
+                            $status = if ($behaviour -eq 'StartStuck' -or $behaviour -eq 'QueuedStart') { 'Starting' } else { 'Running' }
                             Set-ItemProperty -LiteralPath $services -Name $id -Value ($value.Substring(0, $cut + 1) + $status)
+                        }
+                    }
+                    if ($request -eq 'ReloadServices' -and $behaviour -eq 'QueuedStart') {
+                        foreach ($property in (Get-ItemProperty -LiteralPath $services).PSObject.Properties) {
+                            if ($property.Name -like 'PS*') { continue }
+                            $fields = ([string]$property.Value).Split(',')
+                            if ($fields.Count -ge 5 -and $fields[$fields.Count - 3].Trim() -eq 'StartCallLogger.bat') {
+                                New-ItemProperty -LiteralPath $control -Name 'Request' -Value "Start:$($property.Name)" -PropertyType String -Force | Out-Null
+                                $queuedAt = Get-Date
+                            }
                         }
                     }
                 }
@@ -282,14 +309,26 @@ Check 'Windows-1252 byte on an unrelated line is preserved; line appended' (Test
 Check 'Typical INF: reloaded, listed, started by id and Running' (Test-Registered $site $r) (Format-Result $site $r)
 Remove-Site $site
 
-# 2. Every byte value except NUL, CR and LF survives on an unrelated line. (A NUL byte is refused
-#    as a sign of UTF-16 or UTF-32 without a byte order mark, as in RemoveLegacyCallLogger.ps1.)
-$all = [byte[]](1..255 | Where-Object { $_ -ne 10 -and $_ -ne 13 })
-$in = ConvertTo-Bytes @('[Other]', $CRLF, 'Blob=', $all, $CRLF, '[System Services]', $CRLF, $historyInf, $CRLF)
-$expected = ConvertTo-Bytes @('[Other]', $CRLF, 'Blob=', $all, $CRLF, '[System Services]', $CRLF, $historyInf, $CRLF, $newLine, $CRLF)
+# 2. Every byte value except NUL, Ctrl-Z, CR and LF survives on an unrelated line before the
+#    section, and a Ctrl-Z after the section is left alone. (NUL is refused as a sign of UTF-16 or
+#    UTF-32 without a byte order mark; a Ctrl-Z before the end of the section is refused because the
+#    Control Program's text-mode reader stops there.)
+$all = [byte[]](1..255 | Where-Object { $_ -ne 10 -and $_ -ne 13 -and $_ -ne 26 })
+$in = ConvertTo-Bytes @('[Other]', $CRLF, 'Blob=', $all, $CRLF, '[System Services]', $CRLF, $historyInf, $CRLF, '[Tail]', $CRLF, 'Z=', 26, $CRLF)
+$expected = ConvertTo-Bytes @('[Other]', $CRLF, 'Blob=', $all, $CRLF, '[System Services]', $CRLF, $historyInf, $CRLF, $newLine, $CRLF, '[Tail]', $CRLF, 'Z=', 26, $CRLF)
 $site = New-Site $in
 $r = Invoke-Script $site
-Check 'All 253 non-NUL, non-newline byte values on an unrelated line are preserved' (Test-SameBytes $r.Bytes $expected) (Format-Result $site $r)
+Check 'All 252 other byte values before the section are preserved; a Ctrl-Z after it is left alone' (Test-SameBytes $r.Bytes $expected) (Format-Result $site $r)
+Remove-Site $site
+$in = ConvertTo-Bytes @('[Other]', $CRLF, 'Z=', 26, $CRLF, '[System Services]', $CRLF, $historyInf, $CRLF)
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'Ctrl-Z before the section: refused, INF unchanged, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*Ctrl-Z*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+Remove-Site $site
+$in = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF, '; note', 26, $CRLF)
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'Ctrl-Z inside the section: refused, INF unchanged, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*Ctrl-Z*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
 Remove-Site $site
 $in = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF, 'X=', 0, $CRLF)
 $site = New-Site $in
@@ -517,6 +556,16 @@ Remove-Site $site
 $site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
 $r = Invoke-Script $site
 Check 'Entry still Starting at the deadline: fails, no start requested' ("$($r.Error)" -like "*still reads 'Starting'*" -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
+Remove-Site $site
+
+# 27b. Someone else queues a start for this entry while the script is about to start it: the queued
+#      request is let through, the entry then reads Starting, and the script waits for it instead
+#      of starting it a second time. Exactly one start in the log, the queued one.
+$site = New-Site $in
+$r = Invoke-Script $site -Behaviour 'QueuedStart' -StartTimeout 8
+$requests = @(Get-Requests $site)
+$entry = @(Get-Entries $site | Where-Object { $_.Executable -eq $newExe })
+Check 'Queued start by someone else: let through, not started a second time, ends Running' ($null -eq $r.Error -and $requests.Count -eq 2 -and $requests[0] -eq 'ReloadServices' -and $requests[1] -like 'Start:*' -and $entry.Count -eq 1 -and $entry[0].Status -eq 'Running') (Format-Result $site $r)
 Remove-Site $site
 
 # 28. A Control Program that writes no TOD: the reload could not be waited for, so nothing is done.

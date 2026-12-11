@@ -32,9 +32,10 @@
     The step fails, and Octopus shows the reason, when:
       - the Control Program writes no TOD heartbeat (see above): without it a finished reload cannot
         be told from a stale list, so nothing is changed.
-      - the INF is UTF-16 or UTF-32, or holds a bare carriage return as a line ending: the Control
-        Program reads the file as single-byte text up to each line feed, so it would not read the
-        section. Nothing is changed.
+      - the INF is UTF-16 or UTF-32, holds a bare carriage return as a line ending, or holds a Ctrl-Z
+        byte before the end of [System Services]: the Control Program reads the file as single-byte
+        text in text mode, line by line up to each line feed and no further than the first Ctrl-Z, so
+        it would not read the section. Nothing is changed.
       - the INF has no [System Services] header the Control Program would read.
       - the service line is in the INF only as a comment (the state after a rollback). Remove the
         ';' first; the line is not added again beside it and nothing is reloaded or started.
@@ -569,6 +570,16 @@ for ($i = $start + 1; $i -lt $lines.Count; $i++) {
     $trimmed = $lines[$i].Text.Trim($trimChars)
     if ($trimmed.Length -gt 0 -and $trimmed[0] -eq '[' -and $trimmed.IndexOf(']') -gt 0) { $end = $i - 1; break }
 }
+# The Control Program opens the INF in text mode (fopen "rt"), so the first Ctrl-Z (0x1A) ends the
+# file for it. A line at or after one is never read, so the section must end before any Ctrl-Z.
+$ctrlZ = $body.IndexOf([char]0x1A)
+if ($ctrlZ -ge 0) {
+    $sectionEnd = 0
+    for ($i = 0; $i -le $end; $i++) { $sectionEnd += $lines[$i].Text.Length + $lines[$i].Ending.Length }
+    if ($ctrlZ -lt $sectionEnd) {
+        throw "INF file ${InfPath} holds a Ctrl-Z byte (0x1A) before the end of $sectionHeader. The Control Program reads the file in text mode and stops at that byte, so a service line after it is never read, and $PackageName cannot be registered. Remove the byte, then deploy again. Nothing was changed."
+    }
+}
 
 # --- Add the line --------------------------------------------------------------------------------------
 
@@ -666,24 +677,41 @@ function Get-EntryStatus([string]$Id) {
 
 # The Control Program's Start stops the process first (SynthesysService::Start calls Stop), so a
 # start sent to an entry that reads Starting would kill a worker that is coming up normally, and one
-# sent while it reads Stopping would race the stop. Wait for either to settle, then start only from
-# Stopped.
+# sent while it reads Stopping would race the stop. Wait for either to settle, and start only from
+# Stopped. A request queued by someone else while this script waits (a start of this very entry,
+# say) is let through first: once it is taken and the next heartbeat shows it was acted on, the
+# status is read again, so the decision to start is always made on the state after that request.
 $deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
 $status = $entry.Status
-while ($status -match '^(Starting|Stopping)$' -and (Get-Date) -lt $deadline) {
-    Write-Host "## $PackageName reads $status. Waiting for it to settle..."
-    Start-Sleep -Milliseconds 1000
+while ($true) {
+    while ($status -match '^(Starting|Stopping)$' -and (Get-Date) -lt $deadline) {
+        Write-Host "## $PackageName reads $status. Waiting for it to settle..."
+        Start-Sleep -Milliseconds 1000
+        $status = Get-EntryStatus $entry.Id
+        if ($null -eq $status) {
+            throw "The Control Program no longer lists $PackageName ($($entry.Id)). $infState Reload the services by hand and start $PackageName."
+        }
+    }
+    if ([string]::Equals($status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "## $PackageName is Running. Nothing to start."
+        return
+    }
+    if (-not [string]::Equals($status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$PackageName still reads '$status' after $StartTimeoutSeconds seconds. It was not started again, because the Control Program stops a service before it starts it. Check the service's own log, then start it by hand in the Control Program if it has stopped."
+    }
+    if (-not (Test-RequestPending $ControlPanelPath)) { break }
+    Write-Host '## Another request is waiting for the Control Program. Letting it through first...'
+    while ((Test-RequestPending $ControlPanelPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (Test-RequestPending $ControlPanelPath) {
+        throw "The Control Program did not take an earlier request within $StartTimeoutSeconds seconds, so $PackageName was not started. $infState Check that the Control Program is running, then start $PackageName by hand."
+    }
+    if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+        throw "The Control Program took an earlier request but wrote no further TOD heartbeat within $StartTimeoutSeconds seconds, so $PackageName was not started. $infState Check that the Control Program is running, then start $PackageName by hand."
+    }
     $status = Get-EntryStatus $entry.Id
     if ($null -eq $status) {
         throw "The Control Program no longer lists $PackageName ($($entry.Id)). $infState Reload the services by hand and start $PackageName."
     }
-}
-if ([string]::Equals($status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "## $PackageName is Running. Nothing to start."
-    return
-}
-if (-not [string]::Equals($status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
-    throw "$PackageName still reads '$status' after $StartTimeoutSeconds seconds. It was not started again, because the Control Program stops a service before it starts it. Check the service's own log, then start it by hand in the Control Program if it has stopped."
 }
 
 Write-Host "## Starting $PackageName ($($entry.Id))..."
