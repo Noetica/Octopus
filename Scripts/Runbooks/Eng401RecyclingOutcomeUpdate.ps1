@@ -17,12 +17,12 @@ Cutover:
 1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
    An editor or save that read a ruleset before Apply can write it back without the outcome.
 2. Run Apply.
-3. Reload the migrated rulesets on each receiving Recycling instance, for example by
+3. While editing is paused, run Preview. If it lists a ruleset or needs a catalogue row,
+   run Apply and repeat Preview before continuing. Resolve any cutover warnings.
+4. Reload the migrated rulesets on each receiving Recycling instance, for example by
    restarting Recycling. Verify the ruleset IDs in its load log before resuming the
    affected campaigns.
-4. Have users reopen Campaign Manager before editing rulesets again.
-5. Run Preview again. It should report that no changes are needed; if it lists a ruleset,
-   run Apply again.
+5. Have users reopen Campaign Manager before editing rulesets again.
 
 .EXAMPLE
 .\Eng401RecyclingOutcomeUpdate.ps1
