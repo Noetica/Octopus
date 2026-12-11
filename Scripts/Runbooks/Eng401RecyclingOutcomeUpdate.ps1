@@ -172,7 +172,8 @@ ORDER BY r.RulesetID;
     foreach ($ruleset in $rulesets) {
         # Recycling loads every enabled ruleset, so an unassigned one goes live as soon as a list points to it.
         [void]$assignments.Ids.Remove($ruleset.RulesetID)
-        if ($ruleset.Disabled -ne 0) { continue }
+        # The default ruleset 0 is migrated even when disabled.
+        if ($ruleset.Disabled -ne 0 -and $ruleset.RulesetID -ne 0) { continue }
         try {
             $edit = Add-OutcomeToRuleset $ruleset.XML $Outcome
         }
@@ -239,8 +240,8 @@ SELECT @Version = COALESCE(MAX(VersionNumber), 0) + 1
 FROM dbo.Phoenix_RuleSet_History WITH (UPDLOCK, HOLDLOCK)
 WHERE RulesetID = @RulesetId;
 
-UPDATE dbo.Phoenix_RuleSet SET [XML] = @Xml WHERE RulesetID = @RulesetId AND Disabled = 0;
-IF @@ROWCOUNT <> 1 THROW 50001, 'Expected to update exactly one enabled ruleset.', 1;
+UPDATE dbo.Phoenix_RuleSet SET [XML] = @Xml WHERE RulesetID = @RulesetId AND (Disabled = 0 OR RulesetID = 0);
+IF @@ROWCOUNT <> 1 THROW 50001, 'Expected to update exactly one enabled or default ruleset.', 1;
 
 INSERT dbo.Phoenix_RuleSet_History
     (RulesetID, VersionNumber, [Name], [XML], VersionComment, [DateTime], Username, PendingVersion)
