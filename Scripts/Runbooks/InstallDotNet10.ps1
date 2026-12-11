@@ -199,11 +199,12 @@ function Test-DotNetInstalled {
     }
     if ([string]::Equals((Convert-Path -LiteralPath $launcher), (Convert-Path -LiteralPath $dotnetHost), [StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "The start commands run the same host: $launcher"
+        Write-Host 'Note: a service inherits the PATH the Control Program had when it started. If the PATH was changed since, restart the Control Program (Synthesys Core Services) before deploying.'
         return $true
     }
     Write-Host "The start commands run a different dotnet, first on the PATH: $launcher. Checking it too..."
     if (Test-HostHasRelease $launcher $MajorVersion $Type) { return $true }
-    $script:launcherProblem = "The x64 release .NET $MajorVersion ($Type) is installed at $dotnetHost, but the dotnet the services' start commands run (dotnet <App>.dll, so the first dotnet on the PATH, $launcher) cannot run it (see the check above). Installing again changes nothing. Put the folder of $dotnetHost before the folder of $launcher on the machine PATH, or remove that other install, then run this runbook again."
+    $script:launcherProblem = "The x64 release .NET $MajorVersion ($Type) is installed at $dotnetHost, but the dotnet the services' start commands run (dotnet <App>.dll, so the first dotnet on the PATH, $launcher) cannot run it (see the check above). Installing again changes nothing. Put the folder of $dotnetHost before the folder of $launcher on the machine PATH, or remove that other install, then restart the Control Program (Synthesys Core Services): it hands every service it starts its own PATH, read when it started. Then run this runbook again."
     return $false
 }
 function Get-DotNetInstallerUrl {

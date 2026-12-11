@@ -367,6 +367,22 @@ $site = New-Site $in
 $r = Invoke-Script $site
 Check 'Bare CR line ending: refused, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*bare carriage return*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
 Remove-Site $site
+# The Control Program reads at most 1,023 bytes of a line at a time: a 1,023-byte comment is one
+# line to it and is fine; a 1,024-byte one, here a comment that carries "[Other]" past the
+# boundary, would be read as two lines with a header in the second, so it is refused.
+$longOk = '; ' + ('x' * 1021)
+$in = ConvertTo-Bytes @('[System Services]', $CRLF, $longOk, $CRLF, $historyInf, $CRLF)
+$expected = ConvertTo-Bytes @('[System Services]', $CRLF, $longOk, $CRLF, $historyInf, $CRLF, $newLine, $CRLF)
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'A 1,023-byte line is accepted and preserved' ((Test-SameBytes $r.Bytes $expected) -and (Test-Registered $site $r)) (Format-Result $site $r)
+Remove-Site $site
+$longBad = '; ' + ('x' * 1021) + '[Other]'
+$in = ConvertTo-Bytes @('[System Services]', $CRLF, $longBad, $CRLF, $historyInf, $CRLF)
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'A line over 1,023 bytes: refused, INF unchanged, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*1,023 bytes*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+Remove-Site $site
 
 # 3. A UTF-8 BOM and a UTF-8 value elsewhere are kept.
 $bom = [byte[]](0xEF, 0xBB, 0xBF)

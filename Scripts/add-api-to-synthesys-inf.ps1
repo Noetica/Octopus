@@ -32,10 +32,11 @@
     The step fails, and Octopus shows the reason, when:
       - the Control Program writes no TOD heartbeat (see above): without it a finished reload cannot
         be told from a stale list, so nothing is changed.
-      - the INF is UTF-16 or UTF-32, holds a bare carriage return as a line ending, or holds a Ctrl-Z
-        byte before the end of [System Services]: the Control Program reads the file as single-byte
-        text in text mode, line by line up to each line feed and no further than the first Ctrl-Z, so
-        it would not read the section. Nothing is changed.
+      - the INF is UTF-16 or UTF-32, holds a bare carriage return as a line ending, holds a line
+        longer than 1,023 bytes, or holds a Ctrl-Z byte before the end of [System Services]: the
+        Control Program reads the file as single-byte text in text mode, line by line up to each line
+        feed, at most 1,023 bytes at a time, and no further than the first Ctrl-Z, so it would not
+        read the file as this script does. Nothing is changed.
       - the INF has no [System Services] header the Control Program would read.
       - the service line is in the INF only as a comment (the state after a rollback). Remove the
         ';' first; the line is not added again beside it and nothing is reloaded or started.
@@ -571,9 +572,15 @@ if ($position -lt $body.Length) {
 }
 # fgets ends a line at LF only, so to the Control Program a bare CR is part of the line before it:
 # a header after one is not at column one and is not read. Refuse rather than register into it.
-foreach ($line in $lines) {
-    if ($line.Ending -eq "`r") {
+# fgets also reads at most 1,023 characters at a time (ServiceManager::LoadInfFile), so a longer
+# line reaches the Control Program as several lines, and a header or service line could be read
+# where this script sees none. Refuse that too, before anything is written.
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Ending -eq "`r") {
         throw "INF file ${InfPath} holds a bare carriage return as a line ending. The Control Program reads lines up to a line feed only, so a header after it is not read, and $PackageName cannot be registered safely. Convert the file's line endings to CRLF, then deploy again. Nothing was changed."
+    }
+    if ($lines[$i].Text.Length -gt 1023) {
+        throw "Line $($i + 1) of INF file ${InfPath} is $($lines[$i].Text.Length) bytes long. The Control Program reads at most 1,023 bytes of a line at a time and treats each part as a line of its own, so it would not read the file as this script does, and $PackageName cannot be registered safely. Shorten that line, then deploy again. Nothing was changed."
     }
 }
 
