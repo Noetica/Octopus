@@ -48,13 +48,24 @@ function New-FakeDotnet {
 }
 
 function Invoke-Installer {
-    # Runs the runbook with -WhatIf. Returns the host output and the exit code it set.
-    param([string]$DotnetPath, [string]$RuntimeType = 'Runtime', [switch]$Force)
+    # Runs the runbook with -WhatIf. Returns the host output and the exit code it set. Unless a
+    # launcher is given, the start commands are taken to run the same host as the x64 install.
+    # The runbook runs with Stop, so its Write-Error surfaces here as a terminating error before its
+    # exit 1 runs; that is a failed run, as it is for Octopus, so it counts as exit 1.
+    param([string]$DotnetPath, [string]$RuntimeType = 'Runtime', [switch]$Force, [string]$LauncherDotnetPath)
+    if (-not $LauncherDotnetPath) { $LauncherDotnetPath = $DotnetPath }
     $global:LASTEXITCODE = 0
-    $output = @(& $scriptPath -DotnetPath $DotnetPath -RuntimeType $RuntimeType -Force:$Force -WhatIf 6>&1 | ForEach-Object { "$_" })
-    return [PSCustomObject]@{ Output = ($output -join "`n"); ExitCode = $LASTEXITCODE }
+    $output = @()
+    $failed = $false
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $output = @(& $scriptPath -DotnetPath $DotnetPath -LauncherDotnetPath $LauncherDotnetPath -RuntimeType $RuntimeType -Force:$Force -WhatIf 6>&1 2>&1 | ForEach-Object { "$_" }) }
+    catch { $output += "$_"; $failed = $true }
+    finally { $ErrorActionPreference = $previous }
+    $code = $LASTEXITCODE
+    if ($failed) { $code = 1 }
+    return [PSCustomObject]@{ Output = ($output -join "`n"); ExitCode = $code }
 }
-
 function Test-Installed($Result) { return ($Result.Output -like '*is already installed*') }
 function Test-NotInstalled($Result) { return ($Result.Output -like '*is not installed*') -and -not (Test-Installed $Result) }
 
@@ -120,7 +131,24 @@ $r = Invoke-Installer $fake.Path
 Check 'Runtime download: 10.0.0 installer' ($r.Output.Contains('Installer: https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.0/dotnet-runtime-10.0.0-win-x64.exe')) $r.Output
 Remove-Item -LiteralPath $fake.Dir -Recurse -Force
 
-# 10. -Force reinstalls over an installed runtime.
+# 10. The dotnet the start commands run (first on the PATH) is checked too. An x86 dotnet there
+#     that lacks the runtime fails the runbook with the PATH advice even though the x64 install is
+#     fine, because installing again would not change which dotnet the start commands run. A
+#     different x64 dotnet there that has the runtime is fine. No dotnet there is not installed.
+$x64 = New-FakeDotnet -Runtimes @($runtime10)
+$x86 = New-FakeDotnet -Runtimes @($runtime8) -Architecture 'x86'
+$r = Invoke-Installer $x64.Path -LauncherDotnetPath $x86.Path
+Check 'x64 install fine, x86 dotnet first on the PATH: fails with the PATH advice' ($r.ExitCode -eq 1 -and $r.Output -like '*first dotnet on the PATH*' -and -not (Test-Installed $r)) $r.Output
+Remove-Item -LiteralPath $x86.Dir -Recurse -Force
+$other = New-FakeDotnet -Runtimes @($runtime10)
+$r = Invoke-Installer $x64.Path -LauncherDotnetPath $other.Path
+Check 'x64 install fine, another x64 dotnet with the runtime first on the PATH: already installed' (Test-Installed $r) $r.Output
+Remove-Item -LiteralPath $other.Dir -Recurse -Force
+$r = Invoke-Installer $x64.Path -LauncherDotnetPath (Join-Path $x64.Dir 'no-such\dotnet.exe')
+Check 'x64 install fine, no runnable dotnet on the PATH: not installed' ((Test-NotInstalled $r) -and $r.Output -like '*could not find one*') $r.Output
+Remove-Item -LiteralPath $x64.Dir -Recurse -Force
+
+# 11. -Force reinstalls over an installed runtime.
 $fake = New-FakeDotnet -Runtimes @($runtime10)
 $r = Invoke-Installer $fake.Path -Force
 Check '-Force with an installed runtime: reinstalls' ($r.Output -like '*Reinstalling*') $r.Output

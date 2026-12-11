@@ -181,6 +181,8 @@ function Start-FakeControlProgram {
         $queuedTakenAt = $null
         $startedAt = Get-Date
         $reloadSeenAt = $null
+        # Ready tells the test the fake is polling; the script ignores values it does not know.
+        Set-ItemProperty -LiteralPath $control -Name 'Ready' -Value '1'
         $end = (Get-Date).AddSeconds($seconds)
         while ((Get-Date) -lt $end) {
             if ($null -ne $queuedTakenAt -and ((Get-Date) - $queuedTakenAt).TotalMilliseconds -gt 1500) {
@@ -276,7 +278,16 @@ function Invoke-Script {
     $job = $null
     if (-not $NoControlProgram) {
         $job = Start-FakeControlProgram $Site $Behaviour
-        Start-Sleep -Milliseconds 700
+        # Wait until the fake is polling and, unless it never writes one, has written its first TOD;
+        # a fixed pause is not enough when both editions' suites run at once.
+        $ready = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $ready) {
+            $item = Get-ItemProperty -LiteralPath $Site.Control -ErrorAction SilentlyContinue
+            $isReady = ($null -ne $item) -and ($null -ne $item.PSObject.Properties['Ready'])
+            if ($isReady -and ($Behaviour -eq 'NoHeartbeat' -or $null -ne $item.PSObject.Properties['TOD'])) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ((Get-Date) -ge $ready) { throw "The fake Control Program did not become ready for $($Site.Dir)" }
     }
     $err = $null
     try {
@@ -548,6 +559,18 @@ Remove-Site $site
 $site = New-Site $withLine -Services @{ $staleId = $staleStopped; '6f1c2b3a-4444-4444-8444-000000000004' = $staleStopped }
 $r = Invoke-Script $site
 Check 'Two entries for the executable: fails, no start' ("$($r.Error)" -like '*lists 2 entries for StartCallLogger.bat*' -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
+Remove-Site $site
+
+# 25b. Another entry with the same service name (a legacy CallLogger.exe still registered as
+#      CallLogger): the Control Program reports Running by window title, so the two cannot be told
+#      apart. The step fails naming both executables, and nothing is started.
+$legacyInf = 'CallLogger.exe,CallLogger,Populates Phoenix_Statistics,40'
+$legacyId = '6f1c2b3a-1111-4111-8111-000000000001'
+$legacyValue = 'CallLogger,Populates Phoenix_Statistics,CallLogger.exe,40,Running'
+$in2 = ConvertTo-Bytes @('[System Services]', $CRLF, $legacyInf, $CRLF, $historyInf, $CRLF)
+$site = New-Site $in2 -Services @{ $historyId = $historyValue; $legacyId = $legacyValue }
+$r = Invoke-Script $site
+Check 'Legacy entry with the same name: fails naming both executables, no start' ("$($r.Error)" -like "*another entry named 'CallLogger'*" -and "$($r.Error)" -like '*CallLogger.exe*' -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
 Remove-Site $site
 
 # 26. The start is taken but the entry never reads Running: the step fails with the status seen.

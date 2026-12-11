@@ -43,7 +43,9 @@
         was read). Nothing is reloaded or started.
       - the Control Program has not taken an earlier request or the reload within
         -ReloadTimeoutSeconds, or after the reload lists no entry, or more than one, for
-        Start<Package>.bat. The INF is already updated then: the message says so, and what to check.
+        Start<Package>.bat, or lists another entry with the same service name (it reports Running
+        by window title, so a legacy entry of the same name would stand in for the new one). The INF
+        is already updated then: the message says so, and what to check.
       - the entry still reads Starting or Stopping after -StartTimeoutSeconds, or does not read
         Running within -StartTimeoutSeconds of the start request. An entry that reads Starting is
         left to finish and never started over, because the Control Program stops a service before
@@ -689,6 +691,15 @@ if ($listed.Count -gt 1) {
     throw "The Control Program lists $($listed.Count) entries for $newExecutable ($(@($listed | ForEach-Object { "$($_.Id): $($_.Name), $($_.Status)" }) -join '; ')), so there is no single service to start. $infState Remove the duplicate from the INF or the service list, reload the services by hand, and start $PackageName."
 }
 $entry = $listed[0]
+# The Control Program reports Running by finding a window with the service's name as its title
+# (SynthesysService::IsRunning), so two entries with the same name cannot be told apart: a legacy
+# CallLogger.exe still registered as CallLogger would make the new StartCallLogger.bat entry read
+# Running before it ever started. Refuse until the other entry is retired.
+$sameName = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { $_.Id -ne $entry.Id -and [string]::Equals($_.Name, $entry.Name, [StringComparison]::OrdinalIgnoreCase) })
+if ($sameName.Count -gt 0) {
+    $others = @($sameName | ForEach-Object { "$($_.Executable) ($($_.Id), $($_.Status))" }) -join '; '
+    throw "The Control Program lists another entry named '$($entry.Name)' besides $newExecutable`: $others. It reports Running by window title, so the two cannot be told apart and $PackageName would read Running while the other one runs. $infState Retire the other entry (for CallLogger.exe, the RemoveLegacyCallLogger runbook), reload the services, then deploy again."
+}
 Write-Host "## The Control Program lists $newExecutable as $($entry.Name) ($($entry.Id)), $($entry.Status)."
 
 # --- Start the service by its id ---------------------------------------------------------------------------
