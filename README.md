@@ -32,6 +32,9 @@ The repository mainly covers:
 - `Scripts/setup-api-tests.ps1` + `Scripts/run-tests.ps1`  
   Deploys test artifacts and executes test assemblies with `dotnet vstest`.
 
+- `Scripts/add-api-to-synthesys-inf.ps1`  
+  The registration step of the API deploy template: adds `Start<Package>.bat,<Package>,<Package>,30` to `[System Services]` in `synthesys.inf`, has the Control Program reload its service list, waits for the reload to finish, confirms exactly one entry for the batch file is listed and starts that entry by its id, waiting until it reads Running. The section is found as the Control Program finds it: the header at column one in exact case, text after it allowed. The INF is changed byte for byte, as the DEF-323 runbooks change it: only the one line is added, every other byte, line ending and byte order mark stays as it was. The step fails, instead of carrying on, when the INF has no such header, the service line is there only as a comment (remove the `;` after a rollback), the INF cannot be written, the Control Program does not list the entry after the reload or lists another entry with the same service name, or the entry does not reach Running in time. Tests: `Tests/AddApiToSynthesysInf.Tests.ps1`.
+
 ### Environment Validation
 
 - `Scripts/healthcheck.ps1`  
@@ -64,6 +67,9 @@ The repository mainly covers:
 
 - `Scripts/Runbooks/RegistryToJson/Convert-RegFileToJson.ps1`  
   Converts registry export (`.reg`) files to JSON/JSONC, with options suited for REST/config workflows.
+
+- `Scripts/Runbooks/InstallDotNet10.ps1`  
+  Installs the x64 .NET 10 runtime (or the ASP.NET Core, Desktop or SDK variant) when it is not already installed. Already installed means an x64 release build at the x64 install location: `DOTNET_ROOT`, the location the installer registers, then `Program Files\dotnet`. The dotnet on the PATH is not consulted, since it can be an x86 or a preview-only install that a service's x64 release build cannot run on. With the default `-Launcher Dotnet`, the dotnet the services' generated start commands run (`dotnet <App>.dll`, so the first on the PATH) must be able to run the DLL too; when it cannot, the runbook fails and says what to change on the PATH, since installing again would not help. For a service started by its own executable, such as `CallLogger.exe`, run it with `-Launcher AppHost`: the apphost never consults the PATH, so only the x64 install is checked. After an install the same checks must pass, or the runbook fails and says whether a reboot is needed first. The installer is downloaded from Microsoft's `aka.ms/dotnet/10.0/...` channel links, as `check-dotnet-prerequisite.ps1` does, so a fresh install is always the latest .NET 10 patch (or SDK), never a fixed build. Tests: `Tests/InstallDotNet10.Tests.ps1`.
 
 - `Scripts/Runbooks/Write-OctopusVariablesToInf.ps1`  
   Writes selected Octopus variables into `synthesys.inf` (or any INF) using explicit mappings in the form `Section|Key|Octopus.VariableName`. Only the mapped keys change: every other byte, line ending and byte order mark stays as it was, under Windows PowerShell 5.1 and PowerShell 7 (DEF-323).
