@@ -6,12 +6,22 @@
     Checks if .NET 10 Runtime is installed on the machine. If not present,
     downloads and installs it silently without requiring a reboot.
 
+    Installed means an x64 release build (10.<minor>.<patch>, no prerelease suffix) of the requested
+    type at the x64 install location: DOTNET_ROOT if set, else the install location the x64
+    installer registers under HKLM\SOFTWARE\dotnet\Setup, else Program Files\dotnet. The dotnet on
+    the PATH is not consulted: it can be an x86 or a preview-only install, which an x64 release
+    build of a service cannot run on. The RemoveLegacyCallLogger runbook makes the same check.
+
 .PARAMETER RuntimeType
     The type of .NET runtime to install: 'Runtime', 'AspNetCore', 'Desktop', or 'SDK'.
     Defaults to 'Runtime'.
 
 .PARAMETER Force
     Force installation even if .NET 10 is already detected.
+
+.PARAMETER DotnetPath
+    The dotnet host asked what is installed. By default the x64 install location is resolved as
+    described above. Set it only to test the runbook against another host.
 
 .PARAMETER WhatIf
     Shows what would happen without making any changes.
@@ -40,7 +50,10 @@ param(
     [string]$RuntimeType = 'Runtime',
 
     [Parameter(Mandatory = $false)]
-    [switch]$Force
+    [switch]$Force,
+
+    [Parameter(Mandatory = $false)]
+    [string]$DotnetPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,42 +70,90 @@ $DownloadUrls = @{
     'SDK'        = "https://download.visualstudio.microsoft.com/download/pr/dotnet-sdk-$DotNetVersion-win-x64.exe"
 }
 
+function Resolve-DotnetHost([string]$Explicit) {
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
+    foreach ($name in @('DOTNET_ROOT_X64', 'DOTNET_ROOT')) {
+        $root = [Environment]::GetEnvironmentVariable($name)
+        if ($root -and (Test-Path -LiteralPath $root -PathType Container)) { return (Join-Path $root 'dotnet.exe') }
+    }
+    try {
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry32)
+        try {
+            $key = $hive.OpenSubKey('SOFTWARE\dotnet\Setup\InstalledVersions\x64')
+            if ($null -ne $key) {
+                try {
+                    $location = [string]$key.GetValue('InstallLocation')
+                    if (-not [string]::IsNullOrWhiteSpace($location)) { return (Join-Path $location 'dotnet.exe') }
+                }
+                finally { $key.Close() }
+            }
+        }
+        finally { $hive.Close() }
+    }
+    catch { }
+    $programFiles = [Environment]::GetEnvironmentVariable('ProgramW6432')
+    if ([string]::IsNullOrWhiteSpace($programFiles)) { $programFiles = $env:ProgramFiles }
+    return (Join-Path $programFiles 'dotnet\dotnet.exe')
+}
+
 function Test-DotNetInstalled {
+    # True only when an x64 release build of the requested type and major version is installed at
+    # the x64 install location. The PATH is not consulted: the dotnet on it can be an x86 or a
+    # preview-only install, which an x64 release build of a service cannot run on, and the first
+    # version of this check took either for "installed" and skipped the install.
     param(
         [int]$MajorVersion,
         [string]$Type
     )
 
-    Write-Host "Checking for .NET $MajorVersion ($Type)..."
+    Write-Host "Checking for an x64 release .NET $MajorVersion ($Type)..."
+
+    $dotnetHost = Resolve-DotnetHost $script:DotnetPath
+    if (-not (Test-Path -LiteralPath $dotnetHost -PathType Leaf)) {
+        Write-Host "No dotnet host at $dotnetHost."
+        return $false
+    }
+    Write-Host "dotnet host: $dotnetHost"
 
     try {
-        switch ($Type) {
-            'SDK' {
-                $sdks = & dotnet --list-sdks 2>$null
-                if ($sdks) {
-                    $installed = $sdks | Where-Object { $_ -match "^$MajorVersion\." }
-                    return $null -ne $installed
-                }
-            }
-            default {
-                $runtimes = & dotnet --list-runtimes 2>$null
-                if ($runtimes) {
-                    $runtimeName = switch ($Type) {
-                        'Runtime'    { 'Microsoft.NETCore.App' }
-                        'AspNetCore' { 'Microsoft.AspNetCore.App' }
-                        'Desktop'    { 'Microsoft.WindowsDesktop.App' }
-                    }
-                    $installed = $runtimes | Where-Object { $_ -match "^$runtimeName $MajorVersion\." }
-                    return $null -ne $installed
-                }
-            }
+        $hostInfo = @(& $dotnetHost --info) -join "`n"
+        if ($hostInfo -notmatch '(?m)^Host:\s*\n[ \t]+Version:[^\n]*\n[ \t]+Architecture:[ \t]+x64[ \t\r]*$') {
+            Write-Host "The dotnet host at $dotnetHost does not report an x64 host."
+            return $false
         }
+
+        # A release version is <major>.<minor>.<patch> followed by a space; a prerelease suffix
+        # (10.0.0-rc.2) does not count. A release build does not roll forward onto a preview.
+        if ($Type -eq 'SDK') {
+            $listed = @(& $dotnetHost --list-sdks | ForEach-Object { "$_" })
+            $pattern = "^$MajorVersion\.\d+\.\d+ "
+        }
+        else {
+            $runtimeName = switch ($Type) {
+                'Runtime'    { 'Microsoft.NETCore.App' }
+                'AspNetCore' { 'Microsoft.AspNetCore.App' }
+                'Desktop'    { 'Microsoft.WindowsDesktop.App' }
+            }
+            $listed = @(& $dotnetHost --list-runtimes | ForEach-Object { "$_" })
+            $pattern = '^' + [regex]::Escape($runtimeName) + " $MajorVersion\.\d+\.\d+ "
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "The dotnet host at $dotnetHost could not list what is installed (exit code $LASTEXITCODE)."
+            return $false
+        }
+
+        $installed = @($listed | Where-Object { $_ -match $pattern })
+        if ($installed.Count -gt 0) {
+            Write-Host "Found: $($installed[0])"
+            return $true
+        }
+        Write-Host "No x64 release .NET $MajorVersion ($Type) at $dotnetHost. It lists: $($listed -join '; ')"
+        return $false
     }
     catch {
-        Write-Host "dotnet command not found or error checking version"
+        Write-Host "Could not query the dotnet host at ${dotnetHost}: $_"
+        return $false
     }
-
-    return $false
 }
 
 function Get-DotNetInstallerUrl {
@@ -152,6 +213,10 @@ if ($isInstalled -and -not $Force) {
 
 if ($isInstalled -and $Force) {
     Write-Host ".NET $DotNetMajorVersion ($RuntimeType) is installed, but -Force specified. Reinstalling..."
+}
+
+if (-not $isInstalled) {
+    Write-Host ".NET $DotNetMajorVersion ($RuntimeType) x64 release is not installed. Installing..." -ForegroundColor Yellow
 }
 
 # Download the installer

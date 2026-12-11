@@ -32,6 +32,9 @@ The repository mainly covers:
 - `Scripts/setup-api-tests.ps1` + `Scripts/run-tests.ps1`  
   Deploys test artifacts and executes test assemblies with `dotnet vstest`.
 
+- `Scripts/add-api-to-synthesys-inf.ps1`  
+  The registration step of the API deploy template: adds `Start<Package>.bat,<Package>,<Package>,30` to `[System Services]` in `synthesys.inf`, reloads the Control Program's service list, confirms it now lists the new entry and starts the service. The INF is changed byte for byte, as the DEF-323 runbooks change it: only the one line is added, every other byte, line ending and byte order mark stays as it was. The step fails, instead of carrying on to reload and start, when the section is missing, its header has text after it, the INF cannot be written, or the Control Program does not list the entry after the reload. Tests: `Tests/AddApiToSynthesysInf.Tests.ps1`.
+
 ### Environment Validation
 
 - `Scripts/healthcheck.ps1`  
@@ -64,6 +67,9 @@ The repository mainly covers:
 
 - `Scripts/Runbooks/RegistryToJson/Convert-RegFileToJson.ps1`  
   Converts registry export (`.reg`) files to JSON/JSONC, with options suited for REST/config workflows.
+
+- `Scripts/Runbooks/InstallDotNet10.ps1`  
+  Installs the x64 .NET 10 runtime (or the ASP.NET Core, Desktop or SDK variant) when it is not already installed. Already installed means an x64 release build at the x64 install location: `DOTNET_ROOT`, the location the installer registers, then `Program Files\dotnet`. The dotnet on the PATH is not consulted, since it can be an x86 or a preview-only install that a service's x64 release build cannot run on. Tests: `Tests/InstallDotNet10.Tests.ps1`.
 
 - `Scripts/Runbooks/Write-OctopusVariablesToInf.ps1`  
   Writes selected Octopus variables into `synthesys.inf` (or any INF) using explicit mappings in the form `Section|Key|Octopus.VariableName`. Only the mapped keys change: every other byte, line ending and byte order mark stays as it was, under Windows PowerShell 5.1 and PowerShell 7 (DEF-323).
