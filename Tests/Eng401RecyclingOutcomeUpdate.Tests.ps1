@@ -68,6 +68,10 @@ function New-Condition([string]$Value, [bool]$Negative = $false, [string]$ExtraV
     "<Condition><Type>$type</Type><Is>true</Is><Attributes><Attribute><Name>$attribute</Name>" +
         "<ValueList><Value>$Value</Value>$ExtraValues</ValueList></Attribute></Attributes></Condition>"
 }
+function New-ParentCondition([string[]]$Children) {
+    "<Condition><Type>NumberOfAttempts</Type><Is>true</Is><Attributes /><Children>$($Children -join '')</Children></Condition>"
+}
+function Get-OutcomeCount([string]$Xml) { [regex]::Matches($Xml, [regex]::Escape($o)).Count }
 function New-Ruleset([string[]]$Conditions) { '<Ruleset><Rules>' + ($Conditions -join '') + '</Rules></Ruleset>' }
 function ConvertTo-SqlText([string]$Text) { $Text.Replace("'", "''") }
 
@@ -110,6 +114,8 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (1, N'<Additional><Attribute RulesetID="1"
     $busy = New-Condition 'Busy'
     $userEdit = New-Condition 'Busy' $false '<Value>Answer Machine</Value>'
     $negative = New-Condition 'No Answer' $true
+    # No Answer one level down, a was-not No Answer two levels down, and an unrelated Busy condition.
+    $nested = New-ParentCondition @($noAnswer, $busy, (New-ParentCondition @(, $negative)))
     # History rows are @(xml, pending version or $null, name), oldest first.
     $seed = @(
         @{ Id = 0; Disabled = 1; Saved = (New-Ruleset $noAnswer); History = @(, @((New-Ruleset $noAnswer), $null, '')) }
@@ -126,6 +132,8 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (1, N'<Additional><Attribute RulesetID="1"
         @{ Id = 8; Disabled = 0; Saved = (New-Ruleset $noAnswer)
             History = @(@((New-Ruleset $noAnswer), $null, ''), @('<broken', 1, '')) }
         @{ Id = 9; Disabled = 0; Saved = (New-Ruleset $negative); History = @(, @((New-Ruleset $negative), $null, '')) }
+        @{ Id = 10; Disabled = 0; Saved = (New-Ruleset $nested)
+            History = @(@((New-Ruleset $nested), $null, ''), @((New-Ruleset $nested, $userEdit), 1, '')) }
     )
     $sql = "SET IDENTITY_INSERT dbo.Phoenix_RuleSet ON;`n"
     foreach ($ruleset in $seed) {
@@ -181,6 +189,11 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (1, N'<Additional><Attribute RulesetID="1"
     Assert-True '8 invalid draft XML: saved updated, broken draft copied back on top' (
         (Get-SavedXml 8) -like "*$o*" -and (Get-TopHistory 8).XML -eq '<broken' -and (Get-TopHistory 8).PendingVersion -isnot [DBNull])
     Assert-True '9 was-not condition: saved updated' ((Get-SavedXml 9) -like "*$o*")
+    Assert-True '10 nested: both nested No Answer conditions in the saved ruleset get the outcome, Busy does not' (
+        (Get-OutcomeCount (Get-SavedXml 10)) -eq 2)
+    Assert-True '10 nested: both nested No Answer conditions in the draft get the outcome, and the draft edit is kept' (
+        (Get-TopHistory 10).PendingVersion -isnot [DBNull] -and (Get-OutcomeCount (Get-TopHistory 10).XML) -eq 2 -and
+        (Get-TopHistory 10).XML -like '*Answer Machine*')
     Assert-True 'Catalogue row inserted once' ((Invoke-Sql ("SELECT COUNT(*) AS N FROM dbo.Phoenix_RecyclingResults " +
         "WHERE Result COLLATE Latin1_General_100_BIN2 = N'$o'")).Rows[0].N -eq 1)
     Assert-True 'Three backup tables created' ((Invoke-Sql ("SELECT COUNT(*) AS N FROM sys.tables " +
