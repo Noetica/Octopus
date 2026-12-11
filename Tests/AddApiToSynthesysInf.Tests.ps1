@@ -558,9 +558,11 @@ $r = Invoke-Script $site
 Check 'Entry still Starting at the deadline: fails, no start requested' ("$($r.Error)" -like "*still reads 'Starting'*" -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
 Remove-Site $site
 
-# 27b. Someone else queues a start for this entry while the script is about to start it: the queued
-#      request is let through, the entry then reads Starting, and the script waits for it instead
-#      of starting it a second time. Exactly one start in the log, the queued one.
+# 27b. Someone else queues a start for this entry while the script is about to start it. The script
+#      has no separate queue check: its start is written only while nothing is waiting, so the
+#      sender is the first to see the queued request, lets it through, waits for the heartbeat,
+#      reads Starting and waits for it instead of starting a second time. Exactly one start in the
+#      log, the queued one.
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'QueuedStart' -StartTimeout 8
 $requests = @(Get-Requests $site)

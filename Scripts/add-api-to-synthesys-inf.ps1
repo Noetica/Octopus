@@ -443,6 +443,27 @@ function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadlin
     return $false
 }
 
+function Send-ControlRequestIfIdle([string]$Path, [string]$Request) {
+    # Writes a request only if no request is waiting at that moment, and does not wait for it to be
+    # taken. $false when one was waiting: the caller then lets it through and decides again, since
+    # that request may change the very state the decision was made on.
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path $true
+        if ($null -eq $key) { throw "Control Program registry key '$Path' does not exist." }
+        try {
+            if ($null -ne $key.GetValue('Request')) { return $false }
+            $key.SetValue('Request', $Request, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        finally { $key.Dispose() }
+    }
+    else {
+        if (Test-RequestPending $Path) { return $false }
+        New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
+    }
+    Write-Host "Request sent to the Control Program: $Request"
+    return $true
+}
+
 function Wait-ForNextHeartbeat([string]$Path, [datetime]$Deadline) {
     # The Control Program writes TOD (the time of day, to the second) after each request check, and
     # it checks once a second, so TOD changing after a request was taken means the work the request
@@ -678,9 +699,10 @@ function Get-EntryStatus([string]$Id) {
 # The Control Program's Start stops the process first (SynthesysService::Start calls Stop), so a
 # start sent to an entry that reads Starting would kill a worker that is coming up normally, and one
 # sent while it reads Stopping would race the stop. Wait for either to settle, and start only from
-# Stopped. A request queued by someone else while this script waits (a start of this very entry,
-# say) is let through first: once it is taken and the next heartbeat shows it was acted on, the
-# status is read again, so the decision to start is always made on the state after that request.
+# Stopped. The start request is written only while no other request is waiting; if one is (a start
+# of this very entry, say), it is let through first, and once it is taken and the next heartbeat
+# shows it was acted on, the status is read again. So the decision to start is always made on the
+# state after every request seen, and a queued start is never doubled.
 $deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
 $status = $entry.Status
 while ($true) {
@@ -699,7 +721,8 @@ while ($true) {
     if (-not [string]::Equals($status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
         throw "$PackageName still reads '$status' after $StartTimeoutSeconds seconds. It was not started again, because the Control Program stops a service before it starts it. Check the service's own log, then start it by hand in the Control Program if it has stopped."
     }
-    if (-not (Test-RequestPending $ControlPanelPath)) { break }
+    Write-Host "## Starting $PackageName ($($entry.Id))..."
+    if (Send-ControlRequestIfIdle $ControlPanelPath "Start:$($entry.Id)") { break }
     Write-Host '## Another request is waiting for the Control Program. Letting it through first...'
     while ((Test-RequestPending $ControlPanelPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     if (Test-RequestPending $ControlPanelPath) {
@@ -714,9 +737,9 @@ while ($true) {
     }
 }
 
-Write-Host "## Starting $PackageName ($($entry.Id))..."
 $deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
-if (-not (Send-ControlRequest $ControlPanelPath "Start:$($entry.Id)" $deadline)) {
+while ((Test-RequestPending $ControlPanelPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+if (Test-RequestPending $ControlPanelPath) {
     throw "The Control Program did not take the start request for $PackageName within $StartTimeoutSeconds seconds. $infState Start $PackageName by hand in the Control Program."
 }
 $lastStatus = $status
