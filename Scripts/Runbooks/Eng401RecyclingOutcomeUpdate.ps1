@@ -7,7 +7,9 @@ Applies the ENG-401 recycling outcome update to this tenant's database.
 Run this standalone script on the tenant VM in an Octopus runbook Run a Script step.
 Apply is the default. It uses the VM's Synthesys registry connection and backs up all three
 affected tables before writing. Pass -Mode Preview, or set the Octopus variable ENG401.Mode
-to Preview, to report what would change without writing. After Apply, reload the migrated
+to Preview, to report what would change without writing. Campaign Manager drafts are carried
+forward with the outcome added where they have No Answer, so Save and Discard both keep it.
+Invalid XML is reported as a warning and skipped; nothing stops Apply. After Apply, reload the migrated
 rulesets on each receiving Recycling instance, for example by restarting Recycling during
 the cutover. Verify the ruleset IDs in its load log before resuming the affected campaigns.
 
@@ -42,7 +44,7 @@ function Invoke-TenantSql($Connection, $Transaction, [string]$Sql, [hashtable]$P
             else {
                 $command.Parameters.Add($parameter.Key, [System.Data.SqlDbType]::NVarChar, -1)
             }
-            $binding.Value = $parameter.Value
+            $binding.Value = if ($null -eq $parameter.Value) { [DBNull]::Value } else { $parameter.Value }
         }
 
         $reader = $command.ExecuteReader()
@@ -50,7 +52,7 @@ function Invoke-TenantSql($Connection, $Transaction, [string]$Sql, [hashtable]$P
             while ($reader.Read()) {
                 $row = [ordered]@{}
                 for ($i = 0; $i -lt $reader.FieldCount; $i++) {
-                    $row[$reader.GetName($i)] = if (!$reader.IsDBNull($i)) { $reader.GetValue($i) }
+                    $row[$reader.GetName($i)] = if (!$reader.IsDBNull($i)) { $reader.GetValue($i) } else { $null }
                 }
                 [pscustomobject]$row
             }
@@ -159,37 +161,67 @@ function Add-OutcomeToRuleset([string]$OriginalXml, [string]$Outcome) {
 
 function Get-OutcomeUpdatePlan($Connection, $Transaction, [string]$Outcome) {
     $assignments = Get-AssignedRulesetIds $Connection $Transaction
+    # Campaign Manager edits, saves and discards from the highest history version, so with a
+    # pending draft that row is the working copy.
     $rulesets = Invoke-TenantSql $Connection $Transaction @'
 SELECT r.RulesetID, r.Name, r.Disabled, r.[XML],
        CONVERT(bit, CASE WHEN EXISTS (
            SELECT 1 FROM dbo.Phoenix_RuleSet_History h WHERE h.RulesetID = r.RulesetID AND h.PendingVersion IS NOT NULL
-       ) THEN 1 ELSE 0 END) AS HasPendingEdits
+       ) THEN 1 ELSE 0 END) AS HasDraft,
+       latest.[Name] AS DraftName, latest.[XML] AS DraftXml
 FROM dbo.Phoenix_RuleSet r
+OUTER APPLY (
+    SELECT TOP (1) h.[Name], h.[XML] FROM dbo.Phoenix_RuleSet_History h
+    WHERE h.RulesetID = r.RulesetID ORDER BY h.VersionNumber DESC
+) latest
 ORDER BY r.RulesetID;
 '@
-    $matches = [System.Collections.Generic.List[object]]::new()
-    $blocked = $assignments.Invalid
+    $plannedEdits = [System.Collections.Generic.List[object]]::new()
+    $skipped = $assignments.Invalid
     foreach ($ruleset in $rulesets) {
         # Recycling loads every enabled ruleset, so an unassigned one goes live as soon as a list points to it.
         [void]$assignments.Ids.Remove($ruleset.RulesetID)
-        # The default ruleset 0 is migrated even when disabled.
+        # The default ruleset 0 is migrated even when disabled: Campaign Manager copies it into new lists.
         if ($ruleset.Disabled -ne 0 -and $ruleset.RulesetID -ne 0) { continue }
         try {
-            $edit = Add-OutcomeToRuleset $ruleset.XML $Outcome
+            $saved = Add-OutcomeToRuleset $ruleset.XML $Outcome
         }
         catch {
-            Write-Warning "Invalid recycling ruleset XML for ruleset $($ruleset.RulesetID)."
-            $blocked++
+            Write-Warning "Skipping ruleset $($ruleset.RulesetID): its saved XML is invalid."
+            $skipped++
             continue
         }
-        if ($edit.Matching -eq 0) { continue }
-        $matches.Add([pscustomobject]@{
+
+        $hasDraft = [bool]$ruleset.HasDraft -and $null -ne $ruleset.DraftXml
+        $draft = @{ Matching = 0; Changed = 0; Xml = $null }
+        if ($hasDraft) {
+            try {
+                $draft = Add-OutcomeToRuleset $ruleset.DraftXml $Outcome
+            }
+            catch {
+                Write-Warning "Ruleset $($ruleset.RulesetID) has a draft with invalid XML; the draft is kept unchanged."
+                $skipped++
+            }
+        }
+        if ($saved.Matching -eq 0 -and $draft.Matching -eq 0) { continue }
+
+        # A new saved version would sit above the draft, so the draft is copied back on top
+        # (with the outcome added where it has No Answer) for the next Save or Discard.
+        $draftXml = $null
+        if ($hasDraft -and ($saved.Changed -gt 0 -or $draft.Changed -gt 0)) {
+            $draftXml = $(if ($draft.Changed -gt 0) { $draft.Xml } else { [string]$ruleset.DraftXml })
+        }
+        $plannedEdits.Add([pscustomobject]@{
             Id = $ruleset.RulesetID
             Name = $ruleset.Name
-            Matching = $edit.Matching
-            Changed = $edit.Changed
-            Xml = $edit.Xml
-            Pending = $ruleset.HasPendingEdits -and $edit.Changed -gt 0
+            Matching = $saved.Matching
+            Changed = $saved.Changed
+            Xml = $saved.Xml
+            HasDraft = $hasDraft
+            DraftMatching = $draft.Matching
+            DraftChanged = $draft.Changed
+            DraftName = $(if ($hasDraft) { [string]$ruleset.DraftName })
+            DraftXml = $draftXml
         })
     }
     foreach ($id in $assignments.Ids) { Write-Warning "Assigned ruleset $id is missing." }
@@ -203,8 +235,8 @@ SELECT CONVERT(bit, CASE WHEN EXISTS (
 '@ @{ '@Outcome' = $Outcome }
     return @{
         Counts = $assignments.Counts
-        Matches = $matches
-        Blocked = $blocked
+        Edits = $plannedEdits
+        Skipped = $skipped
         NeedsCatalogueRow = !$registered.Registered
     }
 }
@@ -223,33 +255,53 @@ SELECT N'dbo.$backup' AS BackupTable, ROWCOUNT_BIG() AS RowsCopied;
     return $copies
 }
 
-function Assert-PlanCanBeApplied($Plan) {
-    if ($Plan.Blocked -gt 0) { throw 'Resolve the invalid recycling XML or assignments reported above before applying.' }
-    $pendingIds = @($Plan.Matches | Where-Object Pending | ForEach-Object Id)
-    if ($pendingIds.Count -gt 0) {
-        throw ('Resolve pending Campaign Manager edits for ruleset IDs ' + ($pendingIds -join ', ') + ' before applying.')
-    }
+function Get-EditsToWrite($Plan) {
+    @($Plan.Edits | Where-Object { $_.Changed -gt 0 -or $null -ne $_.DraftXml })
 }
 
 function Apply-OutcomeUpdate($Connection, $Transaction, $Plan, [string]$Outcome) {
-    $results = @(foreach ($edit in $Plan.Matches | Where-Object { $_.Changed -gt 0 }) {
-        $version = Invoke-TenantSql $Connection $Transaction @'
+    $results = @(foreach ($edit in Get-EditsToWrite $Plan) {
+        $versions = Invoke-TenantSql $Connection $Transaction @'
 SET NOCOUNT ON;
-DECLARE @Version int;
-SELECT @Version = COALESCE(MAX(VersionNumber), 0) + 1
+DECLARE @Version int, @SavedVersion int, @DraftVersion int, @Pending int;
+SELECT @Version = COALESCE(MAX(VersionNumber), 0), @Pending = COALESCE(MAX(PendingVersion), 0) + 1
 FROM dbo.Phoenix_RuleSet_History WITH (UPDLOCK, HOLDLOCK)
 WHERE RulesetID = @RulesetId;
 
-UPDATE dbo.Phoenix_RuleSet SET [XML] = @Xml WHERE RulesetID = @RulesetId AND (Disabled = 0 OR RulesetID = 0);
-IF @@ROWCOUNT <> 1 THROW 50001, 'Expected to update exactly one enabled or default ruleset.', 1;
+IF @Xml IS NOT NULL
+BEGIN
+    UPDATE dbo.Phoenix_RuleSet SET [XML] = @Xml WHERE RulesetID = @RulesetId AND (Disabled = 0 OR RulesetID = 0);
+    IF @@ROWCOUNT <> 1 THROW 50001, 'Expected to update exactly one enabled or default ruleset.', 1;
 
-INSERT dbo.Phoenix_RuleSet_History
-    (RulesetID, VersionNumber, [Name], [XML], VersionComment, [DateTime], Username, PendingVersion)
-VALUES (@RulesetId, @Version, @Name, @Xml,
-    N'ENG-401: Add RingingStoppedByDialler to No Answer conditions', SYSDATETIME(), ORIGINAL_LOGIN(), NULL);
-SELECT @Version AS VersionNumber;
-'@ @{'@RulesetId' = [int]$edit.Id; '@Name' = [string]$edit.Name; '@Xml' = $edit.Xml }
-        [pscustomobject]@{ RulesetId = $edit.Id; ConditionsChanged = $edit.Changed; HistoryVersion = $version.VersionNumber }
+    SET @Version += 1;
+    SET @SavedVersion = @Version;
+    INSERT dbo.Phoenix_RuleSet_History
+        (RulesetID, VersionNumber, [Name], [XML], VersionComment, [DateTime], Username, PendingVersion)
+    VALUES (@RulesetId, @Version, @Name, @Xml,
+        N'ENG-401: Add RingingStoppedByDialler to No Answer conditions', SYSDATETIME(), ORIGINAL_LOGIN(), NULL);
+END
+
+-- Keep the Campaign Manager draft as the highest version, so Save publishes it and Discard
+-- falls back to the saved version above.
+IF @DraftXml IS NOT NULL
+BEGIN
+    SET @Version += 1;
+    SET @DraftVersion = @Version;
+    INSERT dbo.Phoenix_RuleSet_History
+        (RulesetID, VersionNumber, [Name], [XML], VersionComment, [DateTime], Username, PendingVersion)
+    VALUES (@RulesetId, @Version, @DraftName, @DraftXml,
+        N'ENG-401: Draft carried forward with RingingStoppedByDialler added to No Answer conditions', SYSDATETIME(), ORIGINAL_LOGIN(), @Pending);
+END
+SELECT @SavedVersion AS SavedVersion, @DraftVersion AS DraftVersion;
+'@ @{
+            '@RulesetId' = [int]$edit.Id; '@Name' = [string]$edit.Name; '@Xml' = $edit.Xml
+            '@DraftName' = $edit.DraftName; '@DraftXml' = $edit.DraftXml
+        }
+        [pscustomobject]@{
+            RulesetId = $edit.Id
+            ConditionsChanged = $edit.Changed; HistoryVersion = $versions.SavedVersion
+            DraftConditionsChanged = $edit.DraftChanged; DraftHistoryVersion = $versions.DraftVersion
+        }
     })
 
     $catalogueRows = 0
@@ -301,17 +353,16 @@ try {
     $plan = Get-OutcomeUpdatePlan $connection $null $outcome
     Write-Host ('Tenant scan: ' + ([ordered]@{
         Database = $connection.Database; Mode = $Mode; Scanned = $plan.Counts
-        CatalogueRowNeeded = $plan.NeedsCatalogueRow; InvalidConfigurations = $plan.Blocked
+        CatalogueRowNeeded = $plan.NeedsCatalogueRow; SkippedConfigurations = $plan.Skipped
     } | ConvertTo-Json -Compress))
-    foreach ($match in $plan.Matches) {
-        Write-Host ('Ruleset: ' + ($match | Select-Object Id, Name, Matching, Changed, Pending | ConvertTo-Json -Compress))
+    foreach ($edit in $plan.Edits) {
+        Write-Host ('Ruleset: ' + ($edit | Select-Object Id, Name, Matching, Changed, HasDraft, DraftMatching, DraftChanged |
+            ConvertTo-Json -Compress))
     }
 
     if ($Mode -eq 'Apply') {
         Write-Host 'Before resuming campaigns, verify each receiving Recycling instance has reloaded the migrated rulesets.'
-        Assert-PlanCanBeApplied $plan
-        $changes = @($plan.Matches | Where-Object { $_.Changed -gt 0 })
-        if ($changes.Count -eq 0 -and !$plan.NeedsCatalogueRow) {
+        if ((Get-EditsToWrite $plan).Count -eq 0 -and !$plan.NeedsCatalogueRow) {
             Write-Host 'No recycling ruleset or catalogue changes are needed.'
             return
         }
@@ -320,8 +371,7 @@ try {
         $transaction = $connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
         try {
             $plan = Get-OutcomeUpdatePlan $connection $transaction $outcome
-            Assert-PlanCanBeApplied $plan
-            if (!$plan.NeedsCatalogueRow -and !($plan.Matches | Where-Object { $_.Changed -gt 0 })) {
+            if ((Get-EditsToWrite $plan).Count -eq 0 -and !$plan.NeedsCatalogueRow) {
                 Write-Host 'No recycling ruleset or catalogue changes are needed.'
                 return
             }
