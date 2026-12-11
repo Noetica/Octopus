@@ -379,6 +379,7 @@ Write-Host "## Configuration file: '$InfPath'"
 if (-not (Test-Path -LiteralPath $InfPath -PathType Leaf)) {
     throw "INF file not found: $InfPath. Nothing was changed."
 }
+$InfPath = Convert-Path -LiteralPath $InfPath
 
 $sectionName = 'System Services'
 $newExecutable = "Start$PackageName.bat"
