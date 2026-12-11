@@ -10,8 +10,9 @@ Apply is the default. It uses the VM's Synthesys registry connection and backs u
 affected tables before writing. Pass -Mode Preview, or set the Octopus variable ENG401.Mode
 to Preview, to report what would change without writing. Campaign Manager drafts are carried
 forward with the outcome added where they have No Answer, so Save and Discard both keep it.
-Invalid XML is reported as a warning and skipped; nothing stops Apply. A catalogue spelling
-conflict or duplicate is also reported, since Campaign Manager shows and saves the stored values.
+Invalid XML is reported as a warning and skipped; nothing stops Apply. A catalogue row that
+differs from the outcome only in capitals or surrounding spaces, or a duplicate row, is also
+reported and no row is added, since Campaign Manager shows and saves the stored values.
 
 Cutover:
 1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
@@ -237,12 +238,12 @@ ORDER BY r.RulesetID;
     }
     foreach ($id in $assignments.Ids) { Write-Warning "Assigned ruleset $id is missing." }
 
-    # Campaign Manager lists every matching row, even when the canonical spelling is present.
+    # Campaign Manager lists and saves every row as stored, so rows that differ only in capitals
+    # or surrounding spaces count as conflicts, even when the canonical spelling is present.
     $registered = @(Invoke-TenantSql $Connection $Transaction @'
 SELECT CONVERT(nvarchar(128), Result) AS Result
 FROM dbo.Phoenix_RecyclingResults
-WHERE Result COLLATE Latin1_General_100_CI_AS = @Outcome
-  AND DATALENGTH(CONVERT(nvarchar(128), Result)) = DATALENGTH(@Outcome);
+WHERE LTRIM(RTRIM(CONVERT(nvarchar(128), Result))) COLLATE Latin1_General_100_CI_AS = @Outcome;
 '@ @{ '@Outcome' = $Outcome })
     if ($registered.Count -gt 1) {
         Write-Warning ("Phoenix_RecyclingResults has multiple entries for '$Outcome': $($registered.Result -join ', '). " +
@@ -331,8 +332,7 @@ INSERT dbo.Phoenix_RecyclingResults (Result)
 SELECT @Outcome
 WHERE NOT EXISTS (
     SELECT 1 FROM dbo.Phoenix_RecyclingResults WITH (UPDLOCK, HOLDLOCK)
-    WHERE Result COLLATE Latin1_General_100_CI_AS = @Outcome
-      AND DATALENGTH(CONVERT(nvarchar(128), Result)) = DATALENGTH(@Outcome)
+    WHERE LTRIM(RTRIM(CONVERT(nvarchar(128), Result))) COLLATE Latin1_General_100_CI_AS = @Outcome
 );
 SELECT @@ROWCOUNT AS RowsInserted;
 '@ @{ '@Outcome' = $Outcome }
