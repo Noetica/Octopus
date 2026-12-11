@@ -1,13 +1,14 @@
 <#
 .SYNOPSIS
     Registers a deployed API package as a Synthesys service: adds its line to [System Services] in
-    synthesys.inf, reloads the Control Program's service list and starts the service.
+    synthesys.inf, has the Control Program reload its service list and starts the service.
 
 .DESCRIPTION
     The registration step of the API deploy template, run by every service deployed that way. It
-    adds Start<Package>.bat,<Package>,<Package>,30 to [System Services] unless a line holding that
-    text is already there, asks the Control Program to reload its service list, confirms the
-    Control Program now lists an entry for Start<Package>.bat, then starts the service by name.
+    adds Start<Package>.bat,<Package>,<Package>,30 to [System Services] unless an active line for
+    Start<Package>.bat is already there, asks the Control Program to reload its service list, waits
+    until the reload has finished and the Control Program lists exactly one entry for
+    Start<Package>.bat, then starts that entry by its id and waits until it reads Running.
 
     The INF is changed the same way as Write-OctopusVariablesToInf.ps1 changes it (DEF-323): it is
     read as bytes, the one line is inserted after the section's last non-blank line with that line's
@@ -16,21 +17,32 @@
     place. Earlier versions read the INF as text and wrote the whole of it back as ASCII, which
     turned every non-ASCII byte anywhere in the file into a question mark.
 
+    The section is found the way the Control Program finds it (ServiceManager.cpp,
+    LookupServiceSection): the first line that starts with [System Services] at column one, in that
+    case; text after the closing bracket is allowed, an indented or differently cased header is not
+    that section. It ends at the next line that, trimmed, starts with [ and holds ]. Service lines
+    are read as the Control Program reads them: trimmed, blank and ; lines skipped, fields split on
+    commas and trimmed, the first field the executable.
+
+    The Control Program takes a request by deleting the Request value and then acting on it, and
+    writes the time of day to the TOD value after every request check. So after the reload request
+    is taken, this script waits until TOD changes before it trusts the service list, which means the
+    refresh has finished and a stale entry from before the reload is gone.
+
     The step fails, and Octopus shows the reason, when:
-      - [System Services] is not in the INF, or its header has text after it. The header is
-        recognised on a line of its own, in any case, with spaces or tabs around it: the same rule
-        as the RemoveLegacyCallLogger runbook applies before it retires a legacy service.
+      - the INF has no [System Services] header the Control Program would read.
+      - the service line is in the INF only as a comment (the state after a rollback). Remove the
+        ';' first; the line is not added again beside it and nothing is reloaded or started.
       - the INF cannot be written (read-only, hard-linked, or changed by another process after it
         was read). Nothing is reloaded or started.
-      - the Control Program has not taken an earlier request, does not take the reload, or does not
-        list the new entry after it, within -ReloadTimeoutSeconds. The INF is already updated then:
-        the message says so, and what to check.
-    Earlier versions printed a warning in each of those cases and went on to reload and start, so
-    a deploy could finish green with no service registered.
-
-    A line that already holds the service text, active or commented out, counts as present and is
-    not added again, as before. After a rollback that commented the line out, remove that comment
-    before deploying again.
+      - the Control Program has not taken an earlier request or the reload within
+        -ReloadTimeoutSeconds, or after the reload lists no entry, or more than one, for
+        Start<Package>.bat. The INF is already updated then: the message says so, and what to check.
+      - the entry does not read Running within -StartTimeoutSeconds of the start request. The
+        message gives the status last seen (Starting, Stopped).
+    Earlier versions printed a warning in most of those cases and went on to reload and start, so a
+    deploy could finish green with no service registered, and started by name through a resolver
+    that matched the name anywhere in any entry.
 
 .PARAMETER InfPath
     The INF to update, taken literally. Defaults to the Octopus variable Synthesys.Inf.
@@ -47,8 +59,12 @@
     The registry key the Control Program takes requests from. Defaults to the live key.
 
 .PARAMETER ReloadTimeoutSeconds
-    How long to wait for an earlier request to clear, and then for the Control Program to list the
-    new entry after the reload. Defaults to 30.
+    How long to wait for an earlier request to clear and the reload to be taken, and then again for
+    the reload to finish and the new entry to be listed. Defaults to 30.
+
+.PARAMETER StartTimeoutSeconds
+    How long to wait for the start request to be taken and the entry to read Running. Defaults to
+    120; the Control Program reports Starting for up to 180 seconds after a start.
 
 .EXAMPLE
     .\add-api-to-synthesys-inf.ps1
@@ -72,15 +88,14 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 600)]
-    [int]$ReloadTimeoutSeconds = 30
+    [int]$ReloadTimeoutSeconds = 30,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(1, 900)]
+    [int]$StartTimeoutSeconds = 120
 )
 
 $ErrorActionPreference = 'Stop'
-
-. "$PSScriptRoot\utils\control-service.ps1"
-# control-service.ps1 keeps the Control Program's registry keys in the calling script's scope.
-$script:serviceManager = $ServicesManagerPath
-$script:controlPanel = $ControlPanelPath
 
 function Write-InfFileSafely {
     # Replaces the INF at $Path with $Bytes, never writing the INF in place (DEF-323).
@@ -333,16 +348,44 @@ function Get-ExceptionText($ErrorRecord) {
     return $e.Message
 }
 
+# --- Control Program helpers (as in RemoveLegacyCallLogger.ps1) ------------------------------------------
+
+function Open-ControlProgramKey([string]$Path, [bool]$Writable = $false) {
+    # The Control Program opens its HKLM keys with KEY_WOW64_64KEY even when the caller is 32-bit.
+    $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try { return $hive.OpenSubKey($Path.Substring('HKLM:\'.Length), $Writable) }
+    finally { $hive.Dispose() }
+}
+
+function Get-ControlProgramValues([string]$Path) {
+    # Every value of a Control Program key, by name. A key that does not exist has none.
+    $values = [ordered]@{}
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path
+        if ($null -eq $key) { return $values }
+        try {
+            foreach ($name in $key.GetValueNames()) { $values[$name] = $key.GetValue($name) }
+        }
+        finally { $key.Dispose() }
+    }
+    else {
+        if (-not (Test-Path -LiteralPath $Path)) { return $values }
+        $item = Get-ItemProperty -LiteralPath $Path
+        foreach ($property in $item.PSObject.Properties) {
+            if ($property.Name -notin @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) {
+                $values[$property.Name] = $property.Value
+            }
+        }
+    }
+    return $values
+}
+
 function Get-ServiceEntries([string]$Path) {
     # The Control Program keeps one registry value per service, named by the service's id, holding
     # Name,Description,Executable,Priority,Running. A description may hold commas, so the executable
-    # is the third field from the end. A key that does not exist lists nothing. Read through the
-    # registry provider, as control-service.ps1 reads it, so both see the same entries.
+    # is the third field from the end.
     $entries = @()
-    if (-not (Test-Path -LiteralPath $Path)) { return $entries }
-    $item = Get-ItemProperty -LiteralPath $Path
-    foreach ($property in $item.PSObject.Properties) {
-        if ($property.Name -in @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) { continue }
+    foreach ($property in (Get-ControlProgramValues $Path).GetEnumerator()) {
         $fields = ([string]$property.Value).Split(',')
         if ($fields.Count -lt 5) { continue }
         $entries += [PSCustomObject]@{
@@ -355,8 +398,59 @@ function Get-ServiceEntries([string]$Path) {
     return $entries
 }
 
+function Get-EntriesByExecutable([string]$Path, [string]$Executable) {
+    return @(Get-ServiceEntries $Path | Where-Object { [string]::Equals($_.Executable, $Executable, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+function Get-ControlProgramValue([string]$Path, [string]$Name) {
+    $values = Get-ControlProgramValues $Path
+    if ($values.Contains($Name)) { return [string]$values[$Name] }
+    return $null
+}
+
 function Test-RequestPending([string]$Path) {
-    return ($null -ne (Get-ItemProperty -LiteralPath $Path -Name 'Request' -ErrorAction SilentlyContinue))
+    return ($null -ne (Get-ControlProgramValue $Path 'Request'))
+}
+
+function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadline) {
+    # Writes a request for the Control Program once any earlier one has been taken, then waits until
+    # the Control Program deletes it, which is how it signals that it took the request. $true when it
+    # was taken before the deadline.
+    while ((Test-RequestPending $Path) -and (Get-Date) -lt $Deadline) { Start-Sleep -Milliseconds 500 }
+    if (Test-RequestPending $Path) { return $false }
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path $true
+        if ($null -eq $key) { throw "Control Program registry key '$Path' does not exist." }
+        try { $key.SetValue('Request', $Request, [Microsoft.Win32.RegistryValueKind]::String) }
+        finally { $key.Dispose() }
+    }
+    else {
+        New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
+    }
+    Write-Host "Request sent to the Control Program: $Request"
+    while ((Get-Date) -lt $Deadline) {
+        if (-not (Test-RequestPending $Path)) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Wait-ForNextHeartbeat([string]$Path, [datetime]$Deadline) {
+    # The Control Program writes TOD (the time of day, to the second) after each request check, and
+    # it checks once a second, so TOD changing after a request was taken means the work the request
+    # started has finished. $true when it changed before the deadline. A Control Program build that
+    # does not write TOD cannot be waited for this way: a fixed pause covers two of its checks.
+    $before = Get-ControlProgramValue $Path 'TOD'
+    if ($null -eq $before) {
+        Start-Sleep -Milliseconds 2500
+        return $true
+    }
+    while ((Get-Date) -lt $Deadline) {
+        Start-Sleep -Milliseconds 250
+        $now = Get-ControlProgramValue $Path 'TOD'
+        if ($now -ne $before) { return $true }
+    }
+    return $false
 }
 
 # --- Inputs ------------------------------------------------------------------------------------------
@@ -369,8 +463,8 @@ if ([string]::IsNullOrWhiteSpace($InfPath)) {
 if ([string]::IsNullOrWhiteSpace($PackageName)) {
     throw 'The package name is not set. Pass -PackageName or deploy through a step named "Deploy latest package". Nothing was changed.'
 }
-# The name becomes three fields of a comma-separated INF line and a service name the Control
-# Program matches by text, so it must be plain printable ASCII with no comma, space or wildcard.
+# The name becomes three fields of a comma-separated INF line and the window title the Control
+# Program finds the service by, so it must be plain printable ASCII with no comma, space or wildcard.
 if ($PackageName -match '[^\x21-\x7E]|[,*?\[\]]') {
     throw "Package name '$PackageName' holds a character the service line cannot carry (space, comma, wildcard or non-ASCII). Nothing was changed."
 }
@@ -381,7 +475,7 @@ if (-not (Test-Path -LiteralPath $InfPath -PathType Leaf)) {
 }
 $InfPath = Convert-Path -LiteralPath $InfPath
 
-$sectionName = 'System Services'
+$sectionHeader = '[System Services]'
 $newExecutable = "Start$PackageName.bat"
 $newServiceLine = "$newExecutable,$PackageName,$PackageName,30"
 
@@ -437,53 +531,48 @@ if ($position -lt $body.Length) {
     [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position); Ending = '' })
 }
 
-# --- Find the section ---------------------------------------------------------------------------------
+# --- Find the section, as the Control Program finds it ---------------------------------------------------
 
-# Patterns use [ \t], not \s: in the Latin-1 text \s would also match bytes 85 and A0, which are
-# other characters in Windows-1252. A header is the name up to the first ]; text after it, such as
-# "; site A", does not stop the line being a header, but the service section itself must be on a
-# line of its own (the same rule as RemoveLegacyCallLogger.ps1).
-$headerPattern = '^[ \t]*\[([^\]]*)\]'
-$exactHeaderPattern = '^[ \t]*\[' + [regex]::Escape($sectionName) + '\][ \t]*$'
+# Trim() here removes spaces and tabs only, as CString::Trim does: in the Latin-1 text .NET's
+# whitespace set would also take bytes 85 and A0, which are other characters in Windows-1252.
+$trimChars = [char[]]" `t"
 
-Write-Host "## Finding [$sectionName] section..."
+Write-Host "## Finding $sectionHeader section..."
 $start = -1
-$end = $lines.Count - 1
 for ($i = 0; $i -lt $lines.Count; $i++) {
-    if ($lines[$i].Text -match $headerPattern) {
-        if ($start -lt 0) {
-            if ([string]::Equals($matches[1].Trim([char[]]" `t"), $sectionName, [StringComparison]::OrdinalIgnoreCase)) { $start = $i }
-        }
-        else {
-            $end = $i - 1
-            break
-        }
-    }
+    if ($lines[$i].Text.StartsWith($sectionHeader, [StringComparison]::Ordinal)) { $start = $i; break }
 }
 if ($start -lt 0) {
-    throw "Section [$sectionName] was not found in $InfPath, so $PackageName cannot be registered. Add the section, then deploy again. Nothing was changed."
+    throw "No line of $InfPath starts with $sectionHeader at column one, in that case, which is the only way the Control Program reads the section, so $PackageName cannot be registered. Add the section, then deploy again. Nothing was changed."
 }
-if ($lines[$start].Text -notmatch $exactHeaderPattern) {
-    throw "The [$sectionName] header in $InfPath has text after it ('$($lines[$start].Text.Trim())'), so $PackageName cannot be registered. Put the header on a line of its own, then deploy again. Nothing was changed."
+$end = $lines.Count - 1
+for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+    $trimmed = $lines[$i].Text.Trim($trimChars)
+    if ($trimmed.Length -gt 0 -and $trimmed[0] -eq '[' -and $trimmed.IndexOf(']') -gt 0) { $end = $i - 1; break }
 }
 
 # --- Add the line --------------------------------------------------------------------------------------
 
+# An active line whose first field is the executable is this service, whatever its other fields.
+# The same text behind a ';' is the state after a rollback: adding the line beside it would leave two
+# lines to keep straight, so the operator removes the ';' first.
 $present = $false
 $presentAsComment = $false
 for ($i = $start + 1; $i -le $end; $i++) {
-    if ($lines[$i].Text.IndexOf($newServiceLine, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        $present = $true
-        $presentAsComment = ($lines[$i].Text -match '^[ \t]*;')
-        break
+    $trimmed = $lines[$i].Text.Trim($trimChars)
+    if ($trimmed.Length -eq 0) { continue }
+    if ($trimmed[0] -eq ';') {
+        if ($trimmed.IndexOf($newServiceLine, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $presentAsComment = $true }
+        continue
     }
+    if ([string]::Equals($trimmed.Split(',')[0].Trim($trimChars), $newExecutable, [StringComparison]::OrdinalIgnoreCase)) { $present = $true; break }
 }
 
-if ($presentAsComment) {
-    Write-Host "[!] Entry already exists as a comment (skipped): $newServiceLine"
-}
-elseif ($present) {
+if ($present) {
     Write-Host "[!] Entry already exists (skipped): $newServiceLine"
+}
+elseif ($presentAsComment) {
+    throw "$InfPath holds the $PackageName line in $sectionHeader only as a comment, so the Control Program does not read it and it is not added again beside the comment. Remove the ';' from that line (the state after a rollback), then deploy again. Nothing was changed."
 }
 else {
     # After the section's last non-blank line (a comment counts), or the header when it has none.
@@ -514,41 +603,60 @@ else {
     Write-Host "Saved changes to $InfPath"
 }
 
-# --- Reload the service list and start the service -------------------------------------------------------
+# --- Reload the service list -------------------------------------------------------------------------------
 
-$infState = "The INF now holds the $PackageName line."
-if ($presentAsComment) {
-    $infState = "The INF holds the $PackageName line only as a comment, which counts as present and is not added again: remove the ';' from that line, then reload the services and start $PackageName."
-}
-elseif ($present) {
-    $infState = "The INF already holds the $PackageName line."
-}
-$deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
-
-# Update-ServiceConfig writes the Request value without -Force, so an earlier request the Control
-# Program has not taken yet must clear first.
-while ((Test-RequestPending $ControlPanelPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-if (Test-RequestPending $ControlPanelPath) {
-    throw "The Control Program has not taken an earlier request within $ReloadTimeoutSeconds seconds, so the service list was not reloaded. $infState Check that the Control Program is running, reload the services by hand, and start $PackageName."
-}
+$infState = "The INF holds the $PackageName line."
+$byHand = "Check that the Control Program is running, reload the services by hand, and start $PackageName."
 
 Write-Host '## Reloading the service list...'
-Update-ServiceConfig
-
 $deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
+if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $deadline)) {
+    throw "The Control Program did not take the reload request within $ReloadTimeoutSeconds seconds (an earlier request may still be waiting). $infState $byHand"
+}
+# The request is deleted before the refresh runs, so an entry listed now may be about to go.
+$deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
+if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+    throw "The Control Program took the reload request but reported no further check within $ReloadTimeoutSeconds seconds. $infState $byHand"
+}
 $listed = @()
 while ($true) {
-    if (-not (Test-RequestPending $ControlPanelPath)) {
-        $listed = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { [string]::Equals($_.Executable, $newExecutable, [StringComparison]::OrdinalIgnoreCase) })
-        if ($listed.Count -gt 0) { break }
-    }
-    if ((Get-Date) -ge $deadline) {
-        $names = @(Get-ServiceEntries $ServicesManagerPath | ForEach-Object { $_.Name }) -join ', '
-        throw "The Control Program has not taken the reload or does not list $newExecutable within $ReloadTimeoutSeconds seconds of the reload (it lists: $names). $infState Check that the Control Program is running and read the INF, reload the services by hand, and start $PackageName."
-    }
+    $listed = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
+    if ($listed.Count -gt 0 -or (Get-Date) -ge $deadline) { break }
     Start-Sleep -Milliseconds 500
 }
-Write-Host "## The Control Program lists $newExecutable ($($listed[0].Name), $($listed[0].Status))."
+if ($listed.Count -eq 0) {
+    $names = @(Get-ServiceEntries $ServicesManagerPath | ForEach-Object { $_.Name }) -join ', '
+    throw "The Control Program does not list $newExecutable after the reload (it lists: $names). $infState Check that this machine is the primary server named in [System] Server, that the Control Program could parse the line, reload the services by hand, and start $PackageName."
+}
+if ($listed.Count -gt 1) {
+    throw "The Control Program lists $($listed.Count) entries for $newExecutable ($(@($listed | ForEach-Object { "$($_.Id): $($_.Name), $($_.Status)" }) -join '; ')), so there is no single service to start. $infState Remove the duplicate from the INF or the service list, reload the services by hand, and start $PackageName."
+}
+$entry = $listed[0]
+Write-Host "## The Control Program lists $newExecutable as $($entry.Name) ($($entry.Id)), $($entry.Status)."
 
-Write-Host "## Starting $PackageName..."
-Start-Service -targets $PackageName
+# --- Start the service by its id ---------------------------------------------------------------------------
+
+if ([string]::Equals($entry.Status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
+    Write-Host "## $PackageName is already Running. Nothing to start."
+    return
+}
+
+Write-Host "## Starting $PackageName ($($entry.Id))..."
+$deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
+if (-not (Send-ControlRequest $ControlPanelPath "Start:$($entry.Id)" $deadline)) {
+    throw "The Control Program did not take the start request for $PackageName within $StartTimeoutSeconds seconds. $infState Start $PackageName by hand in the Control Program."
+}
+$lastStatus = $entry.Status
+while ($true) {
+    $current = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { $_.Id -eq $entry.Id })
+    if ($current.Count -eq 0) {
+        throw "The Control Program no longer lists $PackageName ($($entry.Id)) after the start request. $infState Reload the services by hand and start $PackageName."
+    }
+    $lastStatus = $current[0].Status
+    if ([string]::Equals($lastStatus, 'Running', [StringComparison]::OrdinalIgnoreCase)) { break }
+    if ((Get-Date) -ge $deadline) {
+        throw "$PackageName reads '$lastStatus' $StartTimeoutSeconds seconds after the start request, not Running. $infState Check the service's own log, then start it by hand in the Control Program."
+    }
+    Start-Sleep -Milliseconds 1000
+}
+Write-Host "## $PackageName is Running."

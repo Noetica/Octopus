@@ -61,6 +61,8 @@ $ErrorActionPreference = 'Stop'
 # .NET 10 version to install (update as needed)
 $DotNetMajorVersion = 10
 $DotNetVersion = "10.0.0"
+# The SDK is published under its own version: 10.0.100 is the SDK for runtime 10.0.0.
+$DotNetSdkVersion = "10.0.100"
 
 # Download URLs (update these when .NET 10 is released)
 $DownloadUrls = @{
@@ -220,7 +222,9 @@ if (-not $isInstalled) {
 }
 
 # Download the installer
-$installerUrl = Get-DotNetInstallerUrl -Type $RuntimeType -Version $DotNetVersion
+$installerVersion = if ($RuntimeType -eq 'SDK') { $DotNetSdkVersion } else { $DotNetVersion }
+$installerUrl = Get-DotNetInstallerUrl -Type $RuntimeType -Version $installerVersion
+Write-Host "Installer: $installerUrl"
 $installerFileName = Split-Path $installerUrl -Leaf
 $tempPath = Join-Path $env:TEMP $installerFileName
 
@@ -285,12 +289,20 @@ if ($PSCmdlet.ShouldProcess(".NET $DotNetMajorVersion $RuntimeType", "Download a
         }
     }
 
-    # Verify installation
+    # Verify installation. The prerequisite is only satisfied when the x64 release is now found where
+    # the services will look for it, so a failed check fails the runbook rather than warn: the
+    # installer may have asked for a reboot (exit codes 1641 and 3010), or DOTNET_ROOT may point at
+    # an install the installer did not update.
     $verifyInstalled = Test-DotNetInstalled -MajorVersion $DotNetMajorVersion -Type $RuntimeType
     if ($verifyInstalled) {
         Write-Host "Verified: .NET $DotNetMajorVersion ($RuntimeType) is now installed." -ForegroundColor Cyan
     }
+    elseif ($exitCode -eq 1641 -or $exitCode -eq 3010) {
+        Write-Error "Installation completed and asked for a reboot, and the x64 release .NET $DotNetMajorVersion ($RuntimeType) is not found yet. Reboot, then run this runbook again to confirm it before deploying."
+        exit 1
+    }
     else {
-        Write-Warning "Installation completed but verification failed. A reboot may be required."
+        Write-Error "Installation completed but the x64 release .NET $DotNetMajorVersion ($RuntimeType) is still not found where the services will look for it (see the check above). If DOTNET_ROOT or DOTNET_ROOT_X64 points at another install, correct it, then run this runbook again."
+        exit 1
     }
 }

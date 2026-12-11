@@ -112,7 +112,15 @@ $r = Invoke-Installer $fake.Path -RuntimeType 'SDK'
 Check 'preview SDK: not installed' (Test-NotInstalled $r) $r.Output
 Remove-Item -LiteralPath $fake.Dir -Recurse -Force
 
-# 9. -Force reinstalls over an installed runtime.
+# 9. The SDK download uses the SDK's own version, the runtime download the runtime's.
+$fake = New-FakeDotnet -Runtimes @($runtime8)
+$r = Invoke-Installer $fake.Path -RuntimeType 'SDK'
+Check 'SDK download: 10.0.100 installer' ($r.Output.Contains('Installer: https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.100/dotnet-sdk-10.0.100-win-x64.exe')) $r.Output
+$r = Invoke-Installer $fake.Path
+Check 'Runtime download: 10.0.0 installer' ($r.Output.Contains('Installer: https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.0/dotnet-runtime-10.0.0-win-x64.exe')) $r.Output
+Remove-Item -LiteralPath $fake.Dir -Recurse -Force
+
+# 10. -Force reinstalls over an installed runtime.
 $fake = New-FakeDotnet -Runtimes @($runtime10)
 $r = Invoke-Installer $fake.Path -Force
 Check '-Force with an installed runtime: reinstalls' ($r.Output -like '*Reinstalling*') $r.Output
