@@ -172,7 +172,16 @@ function Add-OutcomeToRuleset([string]$OriginalXml, [string]$Outcome) {
 }
 
 function Get-OutcomeUpdatePlan($Connection, $Transaction, [string]$Outcome) {
-    $assignments = Get-AssignedRulesetIds $Connection $Transaction
+    # The assignment scan only feeds warnings and the scan line, which the first, untransacted pass
+    # reports. Skipping it inside the transaction keeps Accounts, Phoenix_Campaign and
+    # Phoenix_OBCampaigns out of the serializable locks, which busy writers such as List Filter
+    # would otherwise wait on until commit.
+    $assignments = if ($null -eq $Transaction) {
+        Get-AssignedRulesetIds $Connection $Transaction
+    }
+    else {
+        @{ Ids = [System.Collections.Generic.HashSet[int]]::new(); Counts = $null; Invalid = 0 }
+    }
     # Campaign Manager edits, saves and discards from the highest history version, so with a
     # pending draft that row is the working copy.
     $rulesets = Invoke-TenantSql $Connection $Transaction @'
@@ -389,7 +398,7 @@ try {
     }
 
     if ($Mode -eq 'Apply') {
-        # Re-read under serializable isolation so assignments, rulesets, and drafts stay stable through commit.
+        # Re-read rulesets, drafts and the catalogue under serializable isolation so they stay stable through commit.
         $transaction = $connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
         try {
             $plan = Get-OutcomeUpdatePlan $connection $transaction $outcome

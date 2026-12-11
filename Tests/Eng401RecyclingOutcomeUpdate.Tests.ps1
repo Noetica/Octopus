@@ -108,6 +108,7 @@ CREATE TABLE dbo.Accounts (AccountId int, Additional ntext NULL);
 CREATE TABLE dbo.Phoenix_Campaign (Campaign_ID int, Additional ntext NULL);
 CREATE TABLE dbo.Phoenix_OBCampaigns (ID int, Additional ntext NULL);
 INSERT dbo.Phoenix_OBCampaigns VALUES (1, N'<Additional><Attribute RulesetID="1" /></Additional>');
+INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99" /></Additional>');
 '@ | Out-Null
 
     $noAnswer = New-Condition 'No Answer'
@@ -155,12 +156,16 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (1, N'<Additional><Attribute RulesetID="1"
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview exits successfully' ($preview.ExitCode -eq 0)
     Assert-True 'Preview warns about invalid saved XML on ruleset 7' ($preview.Text -like '*Skipping ruleset 7*')
+    Assert-True 'Preview warns about the missing assigned ruleset 99' ($preview.Text -like '*Assigned ruleset 99 is missing*')
     Assert-True 'Preview adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
     Assert-True 'Preview leaves ruleset 1 unchanged' ((Get-SavedXml 1) -notlike "*$o*")
 
     Write-Host '== Apply'
     $apply = Invoke-Runbook Apply
     Assert-True 'Apply exits successfully' ($apply.ExitCode -eq 0)
+    # The assignment scan runs only in the first, untransacted pass, so the warning appears once.
+    Assert-True 'Apply warns once about the missing assigned ruleset 99' (
+        [regex]::Matches($apply.Text, 'Assigned ruleset 99 is missing').Count -eq 1)
     Assert-True '0 disabled default: saved ruleset updated' ((Get-SavedXml 0) -like "*$o*")
     Assert-True '0 disabled default: top history row is a saved version with the outcome' (
         (Get-TopHistory 0).XML -like "*$o*" -and (Get-TopHistory 0).PendingVersion -is [DBNull])
