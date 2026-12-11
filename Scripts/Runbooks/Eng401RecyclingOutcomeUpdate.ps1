@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
 Applies the ENG-401 recycling outcome update to this tenant's database.
@@ -9,9 +10,19 @@ Apply is the default. It uses the VM's Synthesys registry connection and backs u
 affected tables before writing. Pass -Mode Preview, or set the Octopus variable ENG401.Mode
 to Preview, to report what would change without writing. Campaign Manager drafts are carried
 forward with the outcome added where they have No Answer, so Save and Discard both keep it.
-Invalid XML is reported as a warning and skipped; nothing stops Apply. After Apply, reload the migrated
-rulesets on each receiving Recycling instance, for example by restarting Recycling during
-the cutover. Verify the ruleset IDs in its load log before resuming the affected campaigns.
+Invalid XML is reported as a warning and skipped; nothing stops Apply. So is a catalogue row
+that spells the outcome with different capitals, which Campaign Manager would save as spelt.
+
+Cutover:
+1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
+   An editor or save that read a ruleset before Apply can write it back without the outcome.
+2. Run Apply.
+3. Reload the migrated rulesets on each receiving Recycling instance, for example by
+   restarting Recycling. Verify the ruleset IDs in its load log before resuming the
+   affected campaigns.
+4. Have users reopen Campaign Manager before editing rulesets again.
+5. Run Preview again. It should report that no changes are needed; if it lists a ruleset,
+   run Apply again.
 
 .EXAMPLE
 .\Eng401RecyclingOutcomeUpdate.ps1
@@ -226,18 +237,23 @@ ORDER BY r.RulesetID;
     }
     foreach ($id in $assignments.Ids) { Write-Warning "Assigned ruleset $id is missing." }
 
+    # An exact spelling wins; a row that differs only in capitals is reported, not duplicated.
     $registered = Invoke-TenantSql $Connection $Transaction @'
-SELECT CONVERT(bit, CASE WHEN EXISTS (
-    SELECT 1 FROM dbo.Phoenix_RecyclingResults
-    WHERE Result COLLATE Latin1_General_100_CI_AS = @Outcome
-      AND DATALENGTH(CONVERT(nvarchar(128), Result)) = DATALENGTH(@Outcome)
-) THEN 1 ELSE 0 END) AS Registered;
+SELECT TOP (1) CONVERT(nvarchar(128), Result) AS Result
+FROM dbo.Phoenix_RecyclingResults
+WHERE Result COLLATE Latin1_General_100_CI_AS = @Outcome
+  AND DATALENGTH(CONVERT(nvarchar(128), Result)) = DATALENGTH(@Outcome)
+ORDER BY CASE WHEN CONVERT(nvarchar(128), Result) COLLATE Latin1_General_100_BIN2 = @Outcome THEN 0 ELSE 1 END;
 '@ @{ '@Outcome' = $Outcome }
+    if ($null -ne $registered -and [string]$registered.Result -cne $Outcome) {
+        Write-Warning ("Phoenix_RecyclingResults spells the outcome '$($registered.Result)'; Campaign Manager " +
+            "will show and save that spelling. Correct it to '$Outcome' before cutover; no row is added.")
+    }
     return @{
         Counts = $assignments.Counts
         Edits = $plannedEdits
         Skipped = $skipped
-        NeedsCatalogueRow = !$registered.Registered
+        NeedsCatalogueRow = $null -eq $registered
     }
 }
 
