@@ -306,7 +306,7 @@ Remove-Site $site
 $in = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF, ';', $newLine, $CRLF)
 $site = New-Site $in
 $r = Invoke-Script $site
-Check 'Commented-out line: not added; fails because the Control Program does not list it' ((Test-SameBytes $r.Bytes $in) -and $null -ne $r.Error -and "$($r.Error)" -like '*does not list StartCallLogger.bat*' -and @(Get-Requests $site) -eq @('ReloadServices')) (Format-Result $site $r)
+Check 'Commented-out line: not added; fails because the Control Program does not list it' ((Test-SameBytes $r.Bytes $in) -and $null -ne $r.Error -and "$($r.Error)" -like '*does not list StartCallLogger.bat*' -and "$($r.Error)" -like '*only as a comment*' -and @(Get-Requests $site) -eq @('ReloadServices')) (Format-Result $site $r)
 Remove-Site $site
 
 # 12. No [System Services] section: the step fails before anything is reloaded or started.
@@ -337,7 +337,7 @@ $in = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF)
 $expected = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF, $newLine, $CRLF)
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'ReloadAddsNothing'
-Check 'Reload lists nothing: fails after the INF update, no start' ((Test-SameBytes $r.Bytes $expected) -and "$($r.Error)" -like '*does not list StartCallLogger.bat*' -and "$($r.Error)" -like '*already holds*' -and @(Get-Requests $site) -eq @('ReloadServices')) (Format-Result $site $r)
+Check 'Reload lists nothing: fails after the INF update, no start' ((Test-SameBytes $r.Bytes $expected) -and "$($r.Error)" -like '*does not list StartCallLogger.bat*' -and "$($r.Error)" -like '*now holds*' -and @(Get-Requests $site) -eq @('ReloadServices')) (Format-Result $site $r)
 Remove-Site $site
 
 # 16. Nothing takes the reload request: the step fails at the deadline.

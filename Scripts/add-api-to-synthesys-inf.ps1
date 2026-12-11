@@ -469,11 +469,19 @@ if ($lines[$start].Text -notmatch $exactHeaderPattern) {
 # --- Add the line --------------------------------------------------------------------------------------
 
 $present = $false
+$presentAsComment = $false
 for ($i = $start + 1; $i -le $end; $i++) {
-    if ($lines[$i].Text.IndexOf($newServiceLine, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $present = $true; break }
+    if ($lines[$i].Text.IndexOf($newServiceLine, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $present = $true
+        $presentAsComment = ($lines[$i].Text -match '^[ \t]*;')
+        break
+    }
 }
 
-if ($present) {
+if ($presentAsComment) {
+    Write-Host "[!] Entry already exists as a comment (skipped): $newServiceLine"
+}
+elseif ($present) {
     Write-Host "[!] Entry already exists (skipped): $newServiceLine"
 }
 else {
@@ -507,7 +515,13 @@ else {
 
 # --- Reload the service list and start the service -------------------------------------------------------
 
-$infState = "The INF already holds the $PackageName line."
+$infState = "The INF now holds the $PackageName line."
+if ($presentAsComment) {
+    $infState = "The INF holds the $PackageName line only as a comment, which counts as present and is not added again: remove the ';' from that line, then reload the services and start $PackageName."
+}
+elseif ($present) {
+    $infState = "The INF already holds the $PackageName line."
+}
 $deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
 
 # Update-ServiceConfig writes the Request value without -Force, so an earlier request the Control
