@@ -536,11 +536,13 @@ Update-ServiceConfig
 
 $listed = @()
 while ($true) {
-    $listed = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { [string]::Equals($_.Executable, $newExecutable, [StringComparison]::OrdinalIgnoreCase) })
-    if ($listed.Count -gt 0) { break }
+    if (-not (Test-RequestPending $ControlPanelPath)) {
+        $listed = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { [string]::Equals($_.Executable, $newExecutable, [StringComparison]::OrdinalIgnoreCase) })
+        if ($listed.Count -gt 0) { break }
+    }
     if ((Get-Date) -ge $deadline) {
         $names = @(Get-ServiceEntries $ServicesManagerPath | ForEach-Object { $_.Name }) -join ', '
-        throw "The Control Program does not list $newExecutable within $ReloadTimeoutSeconds seconds of the reload (it lists: $names). $infState Check that the Control Program is running and read the INF, reload the services by hand, and start $PackageName."
+        throw "The Control Program has not taken the reload or does not list $newExecutable within $ReloadTimeoutSeconds seconds of the reload (it lists: $names). $infState Check that the Control Program is running and read the INF, reload the services by hand, and start $PackageName."
     }
     Start-Sleep -Milliseconds 500
 }
