@@ -40,7 +40,7 @@ function Get-FunctionText {
     return ($fn.Extent.Text -replace "`r`n", "`n")
 }
 
-$registryRoot = 'HKCU:\Software\NoeticaTests\AddApiToSynthesysInf'
+$registryRoot = 'HKCU:\Software\NoeticaTests\AddApiToSynthesysInf\' + [guid]::NewGuid().ToString('N')
 $package = 'CallLogger'
 $newLine = 'StartCallLogger.bat,CallLogger,CallLogger,30'
 $historyInf = 'HistoryLogger.exe,HistoryLogger,Writes CRM history,40'
