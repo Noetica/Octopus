@@ -577,9 +577,10 @@ foreach ($line in $lines) {
 
 # --- Find the section, as the Control Program finds it ---------------------------------------------------
 
-# Trim() here removes spaces and tabs only, as CString::Trim does: in the Latin-1 text .NET's
-# whitespace set would also take bytes 85 and A0, which are other characters in Windows-1252.
-$trimChars = [char[]]" `t"
+# Trim() here removes what CString::Trim removes (space, tab, vertical tab, form feed, CR and LF)
+# and nothing else: in the Latin-1 text .NET's own whitespace set would also take bytes 85 and A0,
+# which are other characters in Windows-1252.
+$trimChars = [char[]]" `t`v`f`r`n"
 
 Write-Host "## Finding $sectionHeader section..."
 $start = -1

@@ -459,6 +459,14 @@ $site = New-Site $in
 $r = Invoke-Script $site
 Check 'Commented-out line with other fields: still the rollback state, fails up front' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*only as a comment*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
 Remove-Site $site
+foreach ($case in @(@{ Name = 'vertical tab'; Byte = 11 }, @{ Name = 'form feed'; Byte = 12 })) {
+    # The Control Program trims these too (CString::Trim) before it looks for the ';'.
+    $in = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF, $case.Byte, ';', $newLine, $CRLF)
+    $site = New-Site $in
+    $r = Invoke-Script $site
+    Check "Commented-out line behind a $($case.Name): still the rollback state, fails up front" ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*only as a comment*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+    Remove-Site $site
+}
 
 # 15. No [System Services] section: the step fails before anything is reloaded or started.
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'A=1', $CRLF)
