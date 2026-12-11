@@ -534,6 +534,7 @@ if (Test-RequestPending $ControlPanelPath) {
 Write-Host '## Reloading the service list...'
 Update-ServiceConfig
 
+$deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
 $listed = @()
 while ($true) {
     if (-not (Test-RequestPending $ControlPanelPath)) {
