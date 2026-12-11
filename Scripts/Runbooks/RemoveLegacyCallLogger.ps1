@@ -29,9 +29,12 @@
         still held after the stop, or on a retired tenant whose new worker is not active, means a
         legacy process the Control Program does not list: the runbook fails and says so rather than
         comment the line out under a running legacy.
-      - The [System Services] header is on a line of its own. The deploy's registration script only
-        recognises it that way; retiring legacy on an INF it cannot register into would leave no
-        logger, so a header with trailing text is refused.
+      - The INF has a [System Services] header the Control Program reads: a line that starts with
+        [System Services] at column one, in that case; text after the bracket is allowed
+        (ServiceManager.cpp, LookupServiceSection). The deploy's registration script
+        (add-api-to-synthesys-inf.ps1) finds the section by the same rule, so an indented or
+        differently cased header is refused: the Control Program does not read it and the new
+        worker could not be registered into it, which would leave the tenant with no logger.
       - No server-specific [<server> System Services] section of the INF, which the Control Program
         also loads on the machine it names, holds an active CallLogger line of either kind. This
         runbook edits only [System Services], so such a line is refused with the section named.
@@ -427,6 +430,27 @@ function Find-Section($Lines, [string]$Name) {
     return [PSCustomObject]@{ Start = $start; End = $end }
 }
 
+function Find-ServicesSection($Lines, [string]$Name) {
+    # A services section found as the Control Program finds it, and as add-api-to-synthesys-inf.ps1
+    # does: the first line that starts with [<Name>] at column one, in that case, text after the
+    # bracket allowed (ServiceManager.cpp, LookupServiceSection). It ends at the next line that,
+    # trimmed as CString::Trim trims (space, tab, vertical tab, form feed, CR, LF), starts with [
+    # and holds ] (IsSection). Its header index and the index of its last line, or $null.
+    $header = "[$Name]"
+    $trimChars = [char[]]" `t`v`f`r`n"
+    $start = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i].Text.StartsWith($header, [StringComparison]::Ordinal)) { $start = $i; break }
+    }
+    if ($start -lt 0) { return $null }
+    $end = $Lines.Count - 1
+    for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
+        $trimmed = $Lines[$i].Text.Trim($trimChars)
+        if ($trimmed.Length -gt 0 -and $trimmed[0] -eq '[' -and $trimmed.IndexOf(']') -gt 0) { $end = $i - 1; break }
+    }
+    return [PSCustomObject]@{ Start = $start; End = $end }
+}
+
 function Get-ServiceLines($Lines, $Section, [string]$Executable) {
     # Indices of the active [System Services] lines whose executable (the first field) is $Executable.
     $found = @()
@@ -756,15 +780,17 @@ if ($netCore10.Count -eq 0) {
 Write-Host "Found $($netCore10[0]) at $dotnetHost"
 
 # 4. The legacy line. Its executable is CallLogger.exe; the new worker's line starts StartCallLogger.bat.
-$services = Find-Section $lines $servicesSection
+# The section is found as the Control Program and the deploy's registration script find it. An
+# indented or differently cased header is one neither reads: retiring legacy on such an INF would
+# leave the new worker unregistrable and the tenant with no logger, so it is refused before
+# anything is stopped.
+$services = Find-ServicesSection $lines $servicesSection
 if ($null -eq $services) {
+    $lenient = Find-Section $lines $servicesSection
+    if ($null -ne $lenient) {
+        throw "The [$servicesSection] header in $infFile is not at column one in that case (line $($lenient.Start + 1): '$($lines[$lenient.Start].Text.Trim())'). The Control Program reads the section only from a line that starts with [$servicesSection], and the deploy's registration script finds it the same way, so the new worker could not be registered after retirement. Correct the header, then run this runbook again. Nothing was changed."
+    }
     throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
-}
-# The deploy's registration script (add-api-to-synthesys-inf.ps1) recognises the header only on a
-# line of its own. Retiring legacy on an INF it cannot register into would leave no logger, so a
-# header with anything after it is refused here, before anything is stopped.
-if ($lines[$services.Start].Text -notmatch '^[ 	]*\[System Services\][ 	]*$') {
-    throw "The [$servicesSection] header in $infFile has text after it ('$($lines[$services.Start].Text.Trim())'). The deploy's registration script only recognises that header on a line of its own, so the new worker could not be registered after retirement. Put the header on a line of its own, then run this runbook again. Nothing was changed."
 }
 $legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
 $newExecutable = 'StartCallLogger.bat'
@@ -772,8 +798,10 @@ $newLines = @(Get-ServiceLines $lines $services $newExecutable)
 $newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
 
 # The Control Program also loads [<server> System Services] on the machine it names. This runbook
-# edits only [System Services], so a CallLogger line of either kind there is refused by name.
-$serverSection = Find-Section $lines "$ServerName $servicesSection"
+# edits only [System Services], so a CallLogger line of either kind there is refused by name. The
+# section is looked up by the same rule (LookupServiceSection), so one the Control Program does not
+# read is not refused.
+$serverSection = Find-ServicesSection $lines "$ServerName $servicesSection"
 if ($null -ne $serverSection) {
     foreach ($executable in @($legacyExecutable, $newExecutable)) {
         if (@(Get-ServiceLines $lines $serverSection $executable).Count -gt 0) {

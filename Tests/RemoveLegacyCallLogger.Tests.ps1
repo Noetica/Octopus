@@ -369,8 +369,9 @@ Remove-Site $site
 
 # 6b. A server-specific [<server> System Services] section with a CallLogger line is refused; another
 #     server's section is not this machine's and is ignored.
-foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false })) {
-    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
+#     A server section the Control Program does not read (indented) is ignored too.
+foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; Indent = '  '; Line = $legacyLine; Fails = $false })) {
+    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "$($case.Indent)[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
     $site = New-Site $in
     $r = Invoke-Runbook $site
     if ($case.Fails) {
@@ -378,7 +379,8 @@ foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, 
         Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
     }
     else {
-        Check "Server section ($($case.Server)): another server's section is ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
+        $why = if ($case.Indent) { 'an indented section the Control Program does not read' } else { "another server's section" }
+        Check "Server section ($($case.Server)): $why is ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
     }
     Remove-Site $site
 }
@@ -394,12 +396,35 @@ $r = Invoke-Runbook $site
 Assert-Bytes 'Folder path, LF endings and ANSI byte: only the legacy line is commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
-# 7b. A header with text after it is refused: the deploy's registration script would not find it.
+# 7b. The section is found as the Control Program finds it (LookupServiceSection), the rule the
+#     deploy's registration script uses too: [System Services] at column one, in that case, text
+#     after the bracket allowed. A header with trailing text is the section.
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services] ; services', $CRLF, $legacyLine, $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services] ; services', $CRLF, ";$legacyLine", $CRLF)
 $site = New-Site $in
 $r = Invoke-Runbook $site
-Check 'Header with trailing text: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*header*line of its own*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
-Check 'Header with trailing text: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Assert-Bytes 'Header with trailing text: accepted, legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Check 'Header with trailing text: legacy stopped and services reloaded' (((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$((Get-Requests $site) -join '|')"
+Remove-Site $site
+
+# 7c. An indented or differently cased header is not one the Control Program reads, so the new
+#     worker could not be registered into it: refused before anything is stopped.
+foreach ($case in @(@{ Label = 'indented'; Header = '  [System Services]' }, @{ Label = 'lower-case'; Header = '[system services]' })) {
+    $in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $case.Header, $CRLF, $legacyLine, $CRLF)
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "Header $($case.Label): refused" ($null -ne $r.Error -and "$($r.Error)" -like '*not at column one in that case*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "Header $($case.Label): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+
+# 7d. An indented header ahead of the real one is skipped, as the Control Program skips it: only
+#     the legacy line under the real header is commented out.
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '  [System Services]', $CRLF, '; old layout', $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '  [System Services]', $CRLF, '; old layout', $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Assert-Bytes 'Indented header before the real one: skipped, legacy line under the real header commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
 # 8. A UTF-8 BOM is kept and none is added.

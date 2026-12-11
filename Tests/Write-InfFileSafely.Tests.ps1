@@ -23,6 +23,7 @@ $writerPath = Join-Path $root 'Scripts\Runbooks\Write-OctopusVariablesToInf.ps1'
 $countryPath = Join-Path $root 'Scripts\Runbooks\SetDefaultCountryCode.ps1'
 $brandingPath = Join-Path $root 'Scripts\Runbooks\AddTalkdeskBranding.ps1'
 $retirePath = Join-Path $root 'Scripts\Runbooks\RemoveLegacyCallLogger.ps1'
+$registerPath = Join-Path $root 'Scripts\add-api-to-synthesys-inf.ps1'
 . (Join-Path $PSScriptRoot 'InfTestHelpers.ps1')
 
 function Get-FunctionText {
@@ -118,6 +119,9 @@ else { Fail 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' '
 $retireText = Get-FunctionText $retirePath 'Write-InfFileSafely'
 if ($writerText -ceq $retireText) { Pass 'RemoveLegacyCallLogger.ps1 carries an identical Write-InfFileSafely' }
 else { Fail 'RemoveLegacyCallLogger.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
+$registerText = Get-FunctionText $registerPath 'Write-InfFileSafely'
+if ($writerText -ceq $registerText) { Pass 'add-api-to-synthesys-inf.ps1 carries an identical Write-InfFileSafely' }
+else { Fail 'add-api-to-synthesys-inf.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
 
 . ([scriptblock]::Create($writerText))
 
