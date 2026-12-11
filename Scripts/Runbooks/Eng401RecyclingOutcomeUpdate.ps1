@@ -10,8 +10,8 @@ Apply is the default. It uses the VM's Synthesys registry connection and backs u
 affected tables before writing. Pass -Mode Preview, or set the Octopus variable ENG401.Mode
 to Preview, to report what would change without writing. Campaign Manager drafts are carried
 forward with the outcome added where they have No Answer, so Save and Discard both keep it.
-Invalid XML is reported as a warning and skipped; nothing stops Apply. So is a catalogue row
-that spells the outcome with different capitals, which Campaign Manager would save as spelt.
+Invalid XML is reported as a warning and skipped; nothing stops Apply. A catalogue spelling
+conflict or duplicate is also reported, since Campaign Manager shows and saves the stored values.
 
 Cutover:
 1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
@@ -237,23 +237,26 @@ ORDER BY r.RulesetID;
     }
     foreach ($id in $assignments.Ids) { Write-Warning "Assigned ruleset $id is missing." }
 
-    # An exact spelling wins; a row that differs only in capitals is reported, not duplicated.
-    $registered = Invoke-TenantSql $Connection $Transaction @'
-SELECT TOP (1) CONVERT(nvarchar(128), Result) AS Result
+    # Campaign Manager lists every matching row, even when the canonical spelling is present.
+    $registered = @(Invoke-TenantSql $Connection $Transaction @'
+SELECT CONVERT(nvarchar(128), Result) AS Result
 FROM dbo.Phoenix_RecyclingResults
 WHERE Result COLLATE Latin1_General_100_CI_AS = @Outcome
-  AND DATALENGTH(CONVERT(nvarchar(128), Result)) = DATALENGTH(@Outcome)
-ORDER BY CASE WHEN CONVERT(nvarchar(128), Result) COLLATE Latin1_General_100_BIN2 = @Outcome THEN 0 ELSE 1 END;
-'@ @{ '@Outcome' = $Outcome }
-    if ($null -ne $registered -and [string]$registered.Result -cne $Outcome) {
-        Write-Warning ("Phoenix_RecyclingResults spells the outcome '$($registered.Result)'; Campaign Manager " +
+  AND DATALENGTH(CONVERT(nvarchar(128), Result)) = DATALENGTH(@Outcome);
+'@ @{ '@Outcome' = $Outcome })
+    if ($registered.Count -gt 1) {
+        Write-Warning ("Phoenix_RecyclingResults has multiple entries for '$Outcome': $($registered.Result -join ', '). " +
+            "Campaign Manager shows each entry. Keep one canonical '$Outcome' entry before cutover; no row is added.")
+    }
+    elseif ($registered.Count -eq 1 -and [string]$registered[0].Result -cne $Outcome) {
+        Write-Warning ("Phoenix_RecyclingResults spells the outcome '$($registered[0].Result)'; Campaign Manager " +
             "will show and save that spelling. Correct it to '$Outcome' before cutover; no row is added.")
     }
     return @{
         Counts = $assignments.Counts
         Edits = $plannedEdits
         Skipped = $skipped
-        NeedsCatalogueRow = $null -eq $registered
+        NeedsCatalogueRow = $registered.Count -eq 0
     }
 }
 
