@@ -88,19 +88,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# .NET 10 version to install (update as needed)
+# The .NET major version this runbook installs. The installer downloaded is always the latest
+# patch of that major version (see Get-DotNetInstallerUrl), never a fixed build.
 $DotNetMajorVersion = 10
-$DotNetVersion = "10.0.0"
-# The SDK is published under its own version: 10.0.100 is the SDK for runtime 10.0.0.
-$DotNetSdkVersion = "10.0.100"
-
-# Download URLs (update these when .NET 10 is released)
-$DownloadUrls = @{
-    'Runtime'    = "https://download.visualstudio.microsoft.com/download/pr/dotnet-runtime-$DotNetVersion-win-x64.exe"
-    'AspNetCore' = "https://download.visualstudio.microsoft.com/download/pr/aspnetcore-runtime-$DotNetVersion-win-x64.exe"
-    'Desktop'    = "https://download.visualstudio.microsoft.com/download/pr/windowsdesktop-runtime-$DotNetVersion-win-x64.exe"
-    'SDK'        = "https://download.visualstudio.microsoft.com/download/pr/dotnet-sdk-$DotNetVersion-win-x64.exe"
-}
 
 function Resolve-DotnetHost([string]$Explicit) {
     if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
@@ -231,26 +221,20 @@ function Test-DotNetInstalled {
 function Get-DotNetInstallerUrl {
     param(
         [string]$Type,
-        [string]$Version
+        [int]$MajorVersion
     )
 
-    # Use the official dotnet-install script to get the correct URL
-    # For now, construct based on known pattern
-    $baseUrl = "https://builds.dotnet.microsoft.com/dotnet"
-    
+    # Microsoft's aka.ms channel links always resolve to the latest patch of the channel (the SDK
+    # link to the latest SDK of it), so a fresh install gets every security fix released so far.
+    # check-dotnet-prerequisite.ps1 downloads from the same links. A fixed build such as 10.0.0
+    # would install the first release of .NET 10 with none of its patches.
+    $channelUrl = "https://aka.ms/dotnet/$MajorVersion.0"
+
     switch ($Type) {
-        'Runtime' {
-            return "$baseUrl/Runtime/$Version/dotnet-runtime-$Version-win-x64.exe"
-        }
-        'AspNetCore' {
-            return "$baseUrl/aspnetcore/Runtime/$Version/aspnetcore-runtime-$Version-win-x64.exe"
-        }
-        'Desktop' {
-            return "$baseUrl/WindowsDesktop/$Version/windowsdesktop-runtime-$Version-win-x64.exe"
-        }
-        'SDK' {
-            return "$baseUrl/Sdk/$Version/dotnet-sdk-$Version-win-x64.exe"
-        }
+        'Runtime'    { return "$channelUrl/dotnet-runtime-win-x64.exe" }
+        'AspNetCore' { return "$channelUrl/aspnetcore-runtime-win-x64.exe" }
+        'Desktop'    { return "$channelUrl/windowsdesktop-runtime-win-x64.exe" }
+        'SDK'        { return "$channelUrl/dotnet-sdk-win-x64.exe" }
     }
 }
 
@@ -298,8 +282,7 @@ if (-not $isInstalled) {
 }
 
 # Download the installer
-$installerVersion = if ($RuntimeType -eq 'SDK') { $DotNetSdkVersion } else { $DotNetVersion }
-$installerUrl = Get-DotNetInstallerUrl -Type $RuntimeType -Version $installerVersion
+$installerUrl = Get-DotNetInstallerUrl -Type $RuntimeType -MajorVersion $DotNetMajorVersion
 Write-Host "Installer: $installerUrl"
 $installerFileName = Split-Path $installerUrl -Leaf
 $tempPath = Join-Path $env:TEMP $installerFileName

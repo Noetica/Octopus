@@ -123,12 +123,16 @@ $r = Invoke-Installer $fake.Path -RuntimeType 'SDK'
 Check 'preview SDK: not installed' (Test-NotInstalled $r) $r.Output
 Remove-Item -LiteralPath $fake.Dir -Recurse -Force
 
-# 9. The SDK download uses the SDK's own version, the runtime download the runtime's.
+# 9. Every download is the 10.0 channel's latest-patch link, never a fixed build.
 $fake = New-FakeDotnet -Runtimes @($runtime8)
 $r = Invoke-Installer $fake.Path -RuntimeType 'SDK'
-Check 'SDK download: 10.0.100 installer' ($r.Output.Contains('Installer: https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.100/dotnet-sdk-10.0.100-win-x64.exe')) $r.Output
+Check 'SDK download: latest 10.0 SDK' ($r.Output.Contains('Installer: https://aka.ms/dotnet/10.0/dotnet-sdk-win-x64.exe')) $r.Output
 $r = Invoke-Installer $fake.Path
-Check 'Runtime download: 10.0.0 installer' ($r.Output.Contains('Installer: https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.0/dotnet-runtime-10.0.0-win-x64.exe')) $r.Output
+Check 'Runtime download: latest 10.0 runtime' ($r.Output.Contains('Installer: https://aka.ms/dotnet/10.0/dotnet-runtime-win-x64.exe')) $r.Output
+$r = Invoke-Installer $fake.Path -RuntimeType 'AspNetCore'
+Check 'ASP.NET Core download: latest 10.0 runtime' ($r.Output.Contains('Installer: https://aka.ms/dotnet/10.0/aspnetcore-runtime-win-x64.exe')) $r.Output
+$r = Invoke-Installer $fake.Path -RuntimeType 'Desktop'
+Check 'Desktop download: latest 10.0 runtime' ($r.Output.Contains('Installer: https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe')) $r.Output
 Remove-Item -LiteralPath $fake.Dir -Recurse -Force
 
 # 10. The dotnet the start commands run (first on the PATH) is checked too. An x86 dotnet there
