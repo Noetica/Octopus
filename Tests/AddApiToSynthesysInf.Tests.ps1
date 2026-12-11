@@ -134,7 +134,9 @@ function Start-FakeControlProgram {
     # on its own would.  QueuedStart: as Normal, but right after the reload someone else queues
     # Start:<id> for the StartCallLogger.bat entry; the fake leaves that request pending for 2 s,
     # then takes it, marks the entry Starting and lets it settle at Running 1.5 s later.
-    # NoHeartbeat: never writes TOD.
+    # SlowEarlierRequest: a Stop:x request queued before the script ran is taken only 3.5 s after
+    # the fake starts, and the reload is taken 2 s after it is first seen; each wait fits a 5 s
+    # timeout, the two together do not.  NoHeartbeat: never writes TOD.
     param($Site, [string]$Behaviour = 'Normal')
     return Start-Job -ArgumentList $Site.Inf, $Site.Services, $Site.Control, $Site.Log, $Behaviour, 90 -ScriptBlock {
         param($inf, $services, $control, $log, $behaviour, $seconds)
@@ -177,6 +179,8 @@ function Start-FakeControlProgram {
         $reloadAt = $null
         $queuedAt = $null
         $queuedTakenAt = $null
+        $startedAt = Get-Date
+        $reloadSeenAt = $null
         $end = (Get-Date).AddSeconds($seconds)
         while ((Get-Date) -lt $end) {
             if ($null -ne $queuedTakenAt -and ((Get-Date) - $queuedTakenAt).TotalMilliseconds -gt 1500) {
@@ -198,6 +202,13 @@ function Start-FakeControlProgram {
             if ($null -ne $item) {
                 $request = [string]$item.Request
                 $take = -not ($behaviour -eq 'NoReload')
+                if ($behaviour -eq 'SlowEarlierRequest') {
+                    if ($request -eq 'Stop:x' -and ((Get-Date) - $startedAt).TotalMilliseconds -lt 3500) { $take = $false }
+                    if ($request -eq 'ReloadServices') {
+                        if ($null -eq $reloadSeenAt) { $reloadSeenAt = Get-Date }
+                        if (((Get-Date) - $reloadSeenAt).TotalMilliseconds -lt 2000) { $take = $false }
+                    }
+                }
                 if ($null -ne $queuedAt -and $null -eq $queuedTakenAt -and $request -like 'Start:*') {
                     # The queued start stays pending for 2 s, then is taken and leaves the entry Starting.
                     if (((Get-Date) - $queuedAt).TotalMilliseconds -lt 2000) { $take = $false }
@@ -568,6 +579,16 @@ $r = Invoke-Script $site -Behaviour 'QueuedStart' -StartTimeout 8
 $requests = @(Get-Requests $site)
 $entry = @(Get-Entries $site | Where-Object { $_.Executable -eq $newExe })
 Check 'Queued start by someone else: let through, not started a second time, ends Running' ($null -eq $r.Error -and $requests.Count -eq 2 -and $requests[0] -eq 'ReloadServices' -and $requests[1] -like 'Start:*' -and $entry.Count -eq 1 -and $entry[0].Status -eq 'Running') (Format-Result $site $r)
+Remove-Site $site
+
+# 27c. An earlier request that takes most of the timeout does not shorten the reload's own wait:
+#      the Stop:x queued before the script is taken after 3.5 s, the reload 2 s after it is seen,
+#      and with a 5 s timeout for each the registration still succeeds.
+$site = New-Site $in
+New-ItemProperty -LiteralPath $site.Control -Name 'Request' -Value 'Stop:x' -PropertyType String | Out-Null
+$r = Invoke-Script $site -Behaviour 'SlowEarlierRequest'
+$requests = @(Get-Requests $site)
+Check 'Earlier request eats most of the timeout: the reload still gets its own full wait' ($null -eq $r.Error -and $requests.Count -eq 3 -and $requests[0] -eq 'Stop:x' -and $requests[1] -eq 'ReloadServices' -and $requests[2] -like 'Start:*') (Format-Result $site $r)
 Remove-Site $site
 
 # 28. A Control Program that writes no TOD: the reload could not be waited for, so nothing is done.

@@ -420,11 +420,13 @@ function Test-RequestPending([string]$Path) {
     return ($null -ne (Get-ControlProgramValue $Path 'Request'))
 }
 
-function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadline) {
+function Send-ControlRequest([string]$Path, [string]$Request, [int]$TimeoutSeconds) {
     # Writes a request for the Control Program once any earlier one has been taken, then waits until
-    # the Control Program deletes it, which is how it signals that it took the request. $true when it
-    # was taken before the deadline.
-    while ((Test-RequestPending $Path) -and (Get-Date) -lt $Deadline) { Start-Sleep -Milliseconds 500 }
+    # the Control Program deletes it, which is how it signals that it took the request. Each wait
+    # gets the full timeout: an earlier request that takes most of it must not leave the new one
+    # with the remainder. $true when it was taken in time.
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Test-RequestPending $Path) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     if (Test-RequestPending $Path) { return $false }
     if ($Path -like 'HKLM:\*') {
         $key = Open-ControlProgramKey $Path $true
@@ -436,7 +438,8 @@ function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadlin
         New-ItemProperty -LiteralPath $Path -Name 'Request' -Value $Request -PropertyType String -Force | Out-Null
     }
     Write-Host "Request sent to the Control Program: $Request"
-    while ((Get-Date) -lt $Deadline) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
         if (-not (Test-RequestPending $Path)) { return $true }
         Start-Sleep -Milliseconds 500
     }
@@ -663,8 +666,7 @@ $infState = "The INF holds the $PackageName line."
 $byHand = "Check that the Control Program is running, reload the services by hand, and start $PackageName."
 
 Write-Host '## Reloading the service list...'
-$deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
-if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $deadline)) {
+if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $ReloadTimeoutSeconds)) {
     throw "The Control Program did not take the reload request within $ReloadTimeoutSeconds seconds (an earlier request may still be waiting). $infState $byHand"
 }
 # The request is deleted before the refresh runs, so an entry listed now may be about to go.
