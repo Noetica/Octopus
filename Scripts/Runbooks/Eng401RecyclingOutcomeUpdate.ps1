@@ -170,8 +170,9 @@ ORDER BY r.RulesetID;
     $matches = [System.Collections.Generic.List[object]]::new()
     $blocked = $assignments.Invalid
     foreach ($ruleset in $rulesets) {
-        $referenced = $assignments.Ids.Remove($ruleset.RulesetID)
-        if ((!$referenced -and $ruleset.RulesetID -ne 0) -or $ruleset.Disabled -ne 0) { continue }
+        # Recycling loads every enabled ruleset, so an unassigned one goes live as soon as a list points to it.
+        [void]$assignments.Ids.Remove($ruleset.RulesetID)
+        if ($ruleset.Disabled -ne 0) { continue }
         try {
             $edit = Add-OutcomeToRuleset $ruleset.XML $Outcome
         }
