@@ -30,6 +30,11 @@
     refresh has finished and a stale entry from before the reload is gone.
 
     The step fails, and Octopus shows the reason, when:
+      - the Control Program writes no TOD heartbeat (see above): without it a finished reload cannot
+        be told from a stale list, so nothing is changed.
+      - the INF is UTF-16 or UTF-32, or holds a bare carriage return as a line ending: the Control
+        Program reads the file as single-byte text up to each line feed, so it would not read the
+        section. Nothing is changed.
       - the INF has no [System Services] header the Control Program would read.
       - the service line is in the INF only as a comment (the state after a rollback). Remove the
         ';' first; the line is not added again beside it and nothing is reloaded or started.
@@ -38,8 +43,10 @@
       - the Control Program has not taken an earlier request or the reload within
         -ReloadTimeoutSeconds, or after the reload lists no entry, or more than one, for
         Start<Package>.bat. The INF is already updated then: the message says so, and what to check.
-      - the entry does not read Running within -StartTimeoutSeconds of the start request. The
-        message gives the status last seen (Starting, Stopped).
+      - the entry still reads Starting or Stopping after -StartTimeoutSeconds, or does not read
+        Running within -StartTimeoutSeconds of the start request. An entry that reads Starting is
+        left to finish and never started over, because the Control Program stops a service before
+        it starts it; the start request goes only to an entry that reads Stopped.
     Earlier versions printed a warning in most of those cases and went on to reload and start, so a
     deploy could finish green with no service registered, and started by name through a resolver
     that matched the name anywhere in any entry.
@@ -438,13 +445,10 @@ function Send-ControlRequest([string]$Path, [string]$Request, [datetime]$Deadlin
 function Wait-ForNextHeartbeat([string]$Path, [datetime]$Deadline) {
     # The Control Program writes TOD (the time of day, to the second) after each request check, and
     # it checks once a second, so TOD changing after a request was taken means the work the request
-    # started has finished. $true when it changed before the deadline. A Control Program build that
-    # does not write TOD cannot be waited for this way: a fixed pause covers two of its checks.
+    # started has finished. $true when it changed before the deadline. The caller has checked that
+    # TOD is written at all.
     $before = Get-ControlProgramValue $Path 'TOD'
-    if ($null -eq $before) {
-        Start-Sleep -Milliseconds 2500
-        return $true
-    }
+    if ($null -eq $before) { return $false }
     while ((Get-Date) -lt $Deadline) {
         Start-Sleep -Milliseconds 250
         $now = Get-ControlProgramValue $Path 'TOD'
@@ -475,6 +479,12 @@ if (-not (Test-Path -LiteralPath $InfPath -PathType Leaf)) {
 }
 $InfPath = Convert-Path -LiteralPath $InfPath
 
+# The reload can only be waited for through the Control Program's TOD heartbeat. Without it there
+# is no way to tell a finished refresh from a stale list, so stop before anything is changed.
+if ($null -eq (Get-ControlProgramValue $ControlPanelPath 'TOD')) {
+    throw "The Control Program writes no TOD value under $ControlPanelPath, so this script cannot tell when a reload has finished and will not register $PackageName blind. Check that the Control Program is running (it writes TOD once a second); if it is a build that does not, register the service by hand. Nothing was changed."
+}
+
 $sectionHeader = '[System Services]'
 $newExecutable = "Start$PackageName.bat"
 $newServiceLine = "$newExecutable,$PackageName,$PackageName,30"
@@ -499,19 +509,21 @@ $codePage = switch -Wildcard ($prefix) {
     'FF-FE*'      { 1200; break }
     'FE-FF*'      { 1201; break }
 }
+# The Control Program (ServiceManager::LoadInfFile) skips a BOM and then reads the file with a
+# narrow fgets, so a UTF-16 or UTF-32 INF is not one it can read the section from. Registering
+# into one would change the file and reload for nothing.
+if ($codePage -and $codePage -ne 65001) {
+    throw "INF file ${InfPath} is UTF-16 or UTF-32 (byte order mark $prefix). The Control Program reads synthesys.inf as single-byte text and cannot read a service section from it, so $PackageName cannot be registered. Save the file as ANSI or UTF-8, then deploy again. Nothing was changed."
+}
 $carrier = [System.Text.Encoding]::GetEncoding(28591)
 $preamble = [byte[]]@()
 if ($codePage -eq 65001) {
     $preamble = [byte[]](0xEF, 0xBB, 0xBF)
 }
-elseif ($codePage) {
-    $carrier = [System.Text.Encoding]::GetEncoding($codePage, [System.Text.EncoderFallback]::ExceptionFallback, [System.Text.DecoderFallback]::ExceptionFallback)
-    $preamble = $carrier.GetPreamble()
-}
 # Single-byte and UTF-8 INF text never holds a NUL byte. One means UTF-16 or UTF-32 without a
-# BOM, which would be read as Latin-1 and have single-byte lines spliced into it.
-if ((-not $codePage -or $codePage -eq 65001) -and [System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
-    throw "INF file ${InfPath} holds NUL bytes: it looks like UTF-16 or UTF-32 without a byte order mark. Nothing was changed."
+# BOM, which the Control Program cannot read either.
+if ([System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
+    throw "INF file ${InfPath} holds NUL bytes: it looks like UTF-16 or UTF-32 without a byte order mark, which the Control Program cannot read. Nothing was changed."
 }
 try {
     $body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
@@ -529,6 +541,13 @@ foreach ($match in [regex]::Matches($body, "\r\n|\n|\r")) {
 }
 if ($position -lt $body.Length) {
     [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position); Ending = '' })
+}
+# fgets ends a line at LF only, so to the Control Program a bare CR is part of the line before it:
+# a header after one is not at column one and is not read. Refuse rather than register into it.
+foreach ($line in $lines) {
+    if ($line.Ending -eq "`r") {
+        throw "INF file ${InfPath} holds a bare carriage return as a line ending. The Control Program reads lines up to a line feed only, so a header after it is not read, and $PackageName cannot be registered safely. Convert the file's line endings to CRLF, then deploy again. Nothing was changed."
+    }
 }
 
 # --- Find the section, as the Control Program finds it ---------------------------------------------------
@@ -553,19 +572,22 @@ for ($i = $start + 1; $i -lt $lines.Count; $i++) {
 
 # --- Add the line --------------------------------------------------------------------------------------
 
-# An active line whose first field is the executable is this service, whatever its other fields.
-# The same text behind a ';' is the state after a rollback: adding the line beside it would leave two
-# lines to keep straight, so the operator removes the ';' first.
+# A line whose first field is the executable is this service, whatever its other fields. Behind a
+# ';' it is the state after a rollback: adding the line beside it would leave two lines to keep
+# straight, so the operator removes the ';' first. Both are judged by the same rule.
+function Test-ServiceLine([string]$Line) {
+    return [string]::Equals($Line.Split(',')[0].Trim($trimChars), $newExecutable, [StringComparison]::OrdinalIgnoreCase)
+}
 $present = $false
 $presentAsComment = $false
 for ($i = $start + 1; $i -le $end; $i++) {
     $trimmed = $lines[$i].Text.Trim($trimChars)
     if ($trimmed.Length -eq 0) { continue }
     if ($trimmed[0] -eq ';') {
-        if ($trimmed.IndexOf($newServiceLine, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $presentAsComment = $true }
+        if (Test-ServiceLine ($trimmed.TrimStart([char[]]';').Trim($trimChars))) { $presentAsComment = $true }
         continue
     }
-    if ([string]::Equals($trimmed.Split(',')[0].Trim($trimChars), $newExecutable, [StringComparison]::OrdinalIgnoreCase)) { $present = $true; break }
+    if (Test-ServiceLine $trimmed) { $present = $true; break }
 }
 
 if ($present) {
@@ -616,7 +638,7 @@ if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $deadline)) {
 # The request is deleted before the refresh runs, so an entry listed now may be about to go.
 $deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
 if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
-    throw "The Control Program took the reload request but reported no further check within $ReloadTimeoutSeconds seconds. $infState $byHand"
+    throw "The Control Program took the reload request but wrote no further TOD heartbeat within $ReloadTimeoutSeconds seconds, so whether the reload finished is unknown. $infState $byHand"
 }
 $listed = @()
 while ($true) {
@@ -636,9 +658,32 @@ Write-Host "## The Control Program lists $newExecutable as $($entry.Name) ($($en
 
 # --- Start the service by its id ---------------------------------------------------------------------------
 
-if ([string]::Equals($entry.Status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "## $PackageName is already Running. Nothing to start."
+function Get-EntryStatus([string]$Id) {
+    $current = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { $_.Id -eq $Id })
+    if ($current.Count -eq 0) { return $null }
+    return $current[0].Status
+}
+
+# The Control Program's Start stops the process first (SynthesysService::Start calls Stop), so a
+# start sent to an entry that reads Starting would kill a worker that is coming up normally, and one
+# sent while it reads Stopping would race the stop. Wait for either to settle, then start only from
+# Stopped.
+$deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
+$status = $entry.Status
+while ($status -match '^(Starting|Stopping)$' -and (Get-Date) -lt $deadline) {
+    Write-Host "## $PackageName reads $status. Waiting for it to settle..."
+    Start-Sleep -Milliseconds 1000
+    $status = Get-EntryStatus $entry.Id
+    if ($null -eq $status) {
+        throw "The Control Program no longer lists $PackageName ($($entry.Id)). $infState Reload the services by hand and start $PackageName."
+    }
+}
+if ([string]::Equals($status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
+    Write-Host "## $PackageName is Running. Nothing to start."
     return
+}
+if (-not [string]::Equals($status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "$PackageName still reads '$status' after $StartTimeoutSeconds seconds. It was not started again, because the Control Program stops a service before it starts it. Check the service's own log, then start it by hand in the Control Program if it has stopped."
 }
 
 Write-Host "## Starting $PackageName ($($entry.Id))..."
@@ -646,13 +691,12 @@ $deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
 if (-not (Send-ControlRequest $ControlPanelPath "Start:$($entry.Id)" $deadline)) {
     throw "The Control Program did not take the start request for $PackageName within $StartTimeoutSeconds seconds. $infState Start $PackageName by hand in the Control Program."
 }
-$lastStatus = $entry.Status
+$lastStatus = $status
 while ($true) {
-    $current = @(Get-ServiceEntries $ServicesManagerPath | Where-Object { $_.Id -eq $entry.Id })
-    if ($current.Count -eq 0) {
+    $lastStatus = Get-EntryStatus $entry.Id
+    if ($null -eq $lastStatus) {
         throw "The Control Program no longer lists $PackageName ($($entry.Id)) after the start request. $infState Reload the services by hand and start $PackageName."
     }
-    $lastStatus = $current[0].Status
     if ([string]::Equals($lastStatus, 'Running', [StringComparison]::OrdinalIgnoreCase)) { break }
     if ((Get-Date) -ge $deadline) {
         throw "$PackageName reads '$lastStatus' $StartTimeoutSeconds seconds after the start request, not Running. $infState Check the service's own log, then start it by hand in the Control Program."

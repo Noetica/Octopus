@@ -56,6 +56,7 @@ $historyValue = 'HistoryLogger,Writes CRM history, with a comma,HistoryLogger.ex
 $staleId = '6f1c2b3a-2222-4222-8222-000000000002'
 $staleRunning = 'CallLogger,CallLogger,StartCallLogger.bat,30,Running'
 $staleStopped = 'CallLogger,CallLogger,StartCallLogger.bat,30,Stopped'
+$staleStarting = 'CallLogger,CallLogger,StartCallLogger.bat,30,Starting'
 
 function New-Site {
     # A temp folder with synthesys.inf holding $InfBytes, plus registry keys under HKCU: a
@@ -128,7 +129,9 @@ function Start-FakeControlProgram {
     # SlowRefreshDropsAll: takes the reload, waits 1.5 s (the refresh running), then drops every
     # entry, the way a line the Control Program could not read disappears on refresh.
     # StartIgnored: takes the start, leaves the status.  StartStuck: sets Starting.
-    # NoHeartbeat: as Normal but never writes TOD.
+    # StartingSettlesRunning / StartingSettlesStopped: as Normal, and 1.5 s after the reload every
+    # entry that reads Starting settles at Running or Stopped, as a worker coming up (or failing)
+    # on its own would.  NoHeartbeat: never writes TOD.
     param($Site, [string]$Behaviour = 'Normal')
     return Start-Job -ArgumentList $Site.Inf, $Site.Services, $Site.Control, $Site.Log, $Behaviour, 90 -ScriptBlock {
         param($inf, $services, $control, $log, $behaviour, $seconds)
@@ -168,8 +171,17 @@ function Start-FakeControlProgram {
             return $listed
         }
         $tick = 0
+        $reloadAt = $null
         $end = (Get-Date).AddSeconds($seconds)
         while ((Get-Date) -lt $end) {
+            if ($null -ne $reloadAt -and $behaviour -like 'StartingSettles*' -and ((Get-Date) - $reloadAt).TotalMilliseconds -gt 1500) {
+                $settled = if ($behaviour -eq 'StartingSettlesRunning') { 'Running' } else { 'Stopped' }
+                foreach ($property in (Get-ItemProperty -LiteralPath $services).PSObject.Properties) {
+                    if ($property.Name -like 'PS*') { continue }
+                    $value = [string]$property.Value
+                    if ($value.EndsWith(',Starting')) { Set-ItemProperty -LiteralPath $services -Name $property.Name -Value ($value.Substring(0, $value.LastIndexOf(',') + 1) + $settled) }
+                }
+            }
             $item = Get-ItemProperty -LiteralPath $control -Name 'Request' -ErrorAction SilentlyContinue
             if ($null -ne $item) {
                 $request = [string]$item.Request
@@ -179,6 +191,7 @@ function Start-FakeControlProgram {
                     Remove-ItemProperty -LiteralPath $control -Name 'Request'
                     Add-Content -LiteralPath $log -Value $request -Encoding Ascii
                     if ($request -eq 'ReloadServices') {
+                        $reloadAt = Get-Date
                         if ($behaviour -eq 'SlowRefreshDropsAll') {
                             Start-Sleep -Milliseconds 1500
                             foreach ($id in @((Get-Listed).Keys)) { Remove-ItemProperty -LiteralPath $services -Name $id }
@@ -283,6 +296,16 @@ $site = New-Site $in
 $r = Invoke-Script $site
 Check 'NUL byte: refused as BOM-less UTF-16, INF unchanged, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*holds NUL bytes*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
 Remove-Site $site
+$in = [byte[]]([System.Text.Encoding]::Unicode.GetPreamble() + [System.Text.Encoding]::Unicode.GetBytes("[System Services]`r`n$historyInf`r`n"))
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'UTF-16 INF: refused, the Control Program cannot read it, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*UTF-16 or UTF-32*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+Remove-Site $site
+$in = ConvertTo-Bytes @('[System]', $CR, 'A=1', $CR, '[System Services]', $CRLF, $historyInf, $CRLF)
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'Bare CR line ending: refused, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*bare carriage return*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+Remove-Site $site
 
 # 3. A UTF-8 BOM and a UTF-8 value elsewhere are kept.
 $bom = [byte[]](0xEF, 0xBB, 0xBF)
@@ -381,6 +404,11 @@ $site = New-Site $in
 $r = Invoke-Script $site
 Check 'Commented-out line: fails up front, INF unchanged, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*only as a comment*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
 Remove-Site $site
+$in = ConvertTo-Bytes @('[System Services]', $CRLF, $historyInf, $CRLF, ';; StartCallLogger.bat, CallLogger, Custom description, 30', $CRLF)
+$site = New-Site $in
+$r = Invoke-Script $site
+Check 'Commented-out line with other fields: still the rollback state, fails up front' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*only as a comment*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+Remove-Site $site
 
 # 15. No [System Services] section: the step fails before anything is reloaded or started.
 $in = ConvertTo-Bytes @('[System]', $CRLF, 'A=1', $CRLF)
@@ -406,14 +434,17 @@ $r = Invoke-Script $site -Behaviour 'ReloadAddsNothing'
 Check 'Reload lists nothing: fails after the INF update, no start' ((Test-SameBytes $r.Bytes $expected) -and "$($r.Error)" -like '*does not list StartCallLogger.bat*' -and "$($r.Error)" -like '*holds the CallLogger line*' -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
 Remove-Site $site
 
-# 18. Nothing takes the reload request: the step fails at the deadline.
+# 18. Nothing takes the reload request: the step fails at the deadline. A Control Program that has
+#     stopped leaves its last TOD behind, so the fixture carries one.
 $site = New-Site $in
+New-ItemProperty -LiteralPath $site.Control -Name 'TOD' -Value '09:00:00' -PropertyType String | Out-Null
 $r = Invoke-Script $site -NoControlProgram
 Check 'No Control Program: fails after the INF update' ((Test-SameBytes $r.Bytes $expected) -and "$($r.Error)" -like '*did not take the reload request*') (Format-Result $site $r)
 Remove-Site $site
 
 # 19. An earlier request nobody takes: the step fails without sending its own, and leaves it alone.
 $site = New-Site $in
+New-ItemProperty -LiteralPath $site.Control -Name 'TOD' -Value '09:00:00' -PropertyType String | Out-Null
 New-ItemProperty -LiteralPath $site.Control -Name 'Request' -Value 'Stop:x' -PropertyType String | Out-Null
 $r = Invoke-Script $site -NoControlProgram
 $request = (Get-ItemProperty -LiteralPath $site.Control -Name 'Request').Request
@@ -472,13 +503,29 @@ $r = Invoke-Script $site -Behaviour 'StartStuck'
 Check 'Start stuck in Starting: fails naming Starting' ("$($r.Error)" -like "*reads 'Starting'*") (Format-Result $site $r)
 Remove-Site $site
 
-# 27. A Control Program that does not write TOD: a fixed pause stands in for the heartbeat.
-$site = New-Site $in
-$r = Invoke-Script $site -Behaviour 'NoHeartbeat'
-Check 'No TOD heartbeat: still registered after the fixed pause' ((Test-SameBytes $r.Bytes $expected) -and (Test-Registered $site $r)) (Format-Result $site $r)
+# 27. An entry that reads Starting is never started over (the Control Program stops before it
+#     starts): the script waits. Settling at Running needs no start; settling at Stopped gets one;
+#     still Starting at the deadline fails without a start.
+$site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
+$r = Invoke-Script $site -Behaviour 'StartingSettlesRunning'
+Check 'Starting entry settles at Running: no start requested' ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq 'ReloadServices' -and @(Get-Entries $site | Where-Object { $_.Id -eq $staleId })[0].Status -eq 'Running') (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
+$r = Invoke-Script $site -Behaviour 'StartingSettlesStopped'
+Check 'Starting entry settles at Stopped: started then, by id' ((Test-Registered $site $r) -and ((Get-Requests $site) -join '|') -eq "ReloadServices|Start:$staleId") (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
+$r = Invoke-Script $site
+Check 'Entry still Starting at the deadline: fails, no start requested' ("$($r.Error)" -like "*still reads 'Starting'*" -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
 Remove-Site $site
 
-# 28. The script carries the same Write-InfFileSafely as the INF writer runbook.
+# 28. A Control Program that writes no TOD: the reload could not be waited for, so nothing is done.
+$site = New-Site $in
+$r = Invoke-Script $site -Behaviour 'NoHeartbeat'
+Check 'No TOD heartbeat: fails before anything is changed, nothing requested' ((Test-SameBytes $r.Bytes $in) -and "$($r.Error)" -like '*writes no TOD value*' -and (Test-NothingRequested $site)) (Format-Result $site $r)
+Remove-Site $site
+
+# 29. The script carries the same Write-InfFileSafely as the INF writer runbook.
 $writerText = Get-FunctionText $writerPath 'Write-InfFileSafely'
 $scriptText = Get-FunctionText $scriptPath 'Write-InfFileSafely'
 Check 'add-api-to-synthesys-inf.ps1 carries an identical Write-InfFileSafely' ($null -ne $writerText -and $writerText -ceq $scriptText) 'Its copy differs from the writer''s, or is missing.'
