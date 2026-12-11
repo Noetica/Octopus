@@ -52,14 +52,14 @@ function Invoke-Installer {
     # launcher is given, the start commands are taken to run the same host as the x64 install.
     # The runbook runs with Stop, so its Write-Error surfaces here as a terminating error before its
     # exit 1 runs; that is a failed run, as it is for Octopus, so it counts as exit 1.
-    param([string]$DotnetPath, [string]$RuntimeType = 'Runtime', [switch]$Force, [string]$LauncherDotnetPath)
+    param([string]$DotnetPath, [string]$RuntimeType = 'Runtime', [switch]$Force, [string]$LauncherDotnetPath, [string]$Launcher = 'Dotnet')
     if (-not $LauncherDotnetPath) { $LauncherDotnetPath = $DotnetPath }
     $global:LASTEXITCODE = 0
     $output = @()
     $failed = $false
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { $output = @(& $scriptPath -DotnetPath $DotnetPath -LauncherDotnetPath $LauncherDotnetPath -RuntimeType $RuntimeType -Force:$Force -WhatIf 6>&1 2>&1 | ForEach-Object { "$_" }) }
+    try { $output = @(& $scriptPath -DotnetPath $DotnetPath -LauncherDotnetPath $LauncherDotnetPath -Launcher $Launcher -RuntimeType $RuntimeType -Force:$Force -WhatIf 6>&1 2>&1 | ForEach-Object { "$_" }) }
     catch { $output += "$_"; $failed = $true }
     finally { $ErrorActionPreference = $previous }
     $code = $LASTEXITCODE
@@ -139,6 +139,10 @@ $x64 = New-FakeDotnet -Runtimes @($runtime10)
 $x86 = New-FakeDotnet -Runtimes @($runtime8) -Architecture 'x86'
 $r = Invoke-Installer $x64.Path -LauncherDotnetPath $x86.Path
 Check 'x64 install fine, x86 dotnet first on the PATH: fails with the PATH advice' ($r.ExitCode -eq 1 -and $r.Output -like '*first dotnet on the PATH*' -and -not (Test-Installed $r)) $r.Output
+# The same machine is fine for a service started by its own executable (CallLogger.exe): the apphost
+# never consults the PATH, so -Launcher AppHost reports the x64 install as installed.
+$r = Invoke-Installer $x64.Path -LauncherDotnetPath $x86.Path -Launcher 'AppHost'
+Check 'Same machine, -Launcher AppHost: already installed, PATH not checked' ((Test-Installed $r) -and $r.ExitCode -eq 0 -and $r.Output -like '*The PATH is not checked*') $r.Output
 Remove-Item -LiteralPath $x86.Dir -Recurse -Force
 $other = New-FakeDotnet -Runtimes @($runtime10)
 $r = Invoke-Installer $x64.Path -LauncherDotnetPath $other.Path

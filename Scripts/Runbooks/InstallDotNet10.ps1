@@ -23,16 +23,23 @@
 .PARAMETER Force
     Force installation even if .NET 10 is already detected.
 
+.PARAMETER Launcher
+    How the services this runbook prepares for are started. 'Dotnet', the default, is the API
+    template's generated "start <App> dotnet <App>.dll": the first dotnet on the PATH runs the
+    service, so that dotnet is checked too. 'AppHost' is a service started by its own executable
+    (CallLogger.exe for the ENG-1212 cutover): the apphost finds the runtime through DOTNET_ROOT, the
+    registered install location or Program Files, never the PATH, so only the x64 install is checked.
+
 .PARAMETER DotnetPath
     The dotnet host asked what is installed. By default the x64 install location is resolved as
     described above. Set it only to test the runbook against another host.
 
 .PARAMETER LauncherDotnetPath
-    The dotnet the services' generated start commands run. setup-api.ps1 writes
-    "start <App> dotnet <App>.dll", so by default this is the first dotnet on the machine PATH, read
-    afresh from the registry. When it is not the x64 install above, it must itself be an x64 host
-    with the requested release, or the services cannot start whatever is installed: the runbook
-    then fails and says what to change on the PATH. Set it only to test the runbook.
+    With -Launcher Dotnet, the dotnet the services' generated start commands run. setup-api.ps1
+    writes "start <App> dotnet <App>.dll", so by default this is the first dotnet on the machine
+    PATH, read afresh from the registry. When it is not the x64 install above, it must itself be an
+    x64 host with the requested release, or the services cannot start whatever is installed: the
+    runbook then fails and says what to change on the PATH. Set it only to test the runbook.
 
 .PARAMETER WhatIf
     Shows what would happen without making any changes.
@@ -49,6 +56,11 @@
     .\InstallDotNet10.ps1 -RuntimeType SDK
     Installs .NET 10 SDK if not already installed.
 
+.EXAMPLE
+    .\InstallDotNet10.ps1 -Launcher AppHost
+    For a service started by its own executable, such as CallLogger.exe: installs the x64 runtime if
+    it is not already installed, without checking which dotnet is first on the PATH.
+
 .NOTES
     Requires administrative privileges.
     Run PowerShell as Administrator.
@@ -62,6 +74,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [switch]$Force,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('Dotnet', 'AppHost')]
+    [string]$Launcher = 'Dotnet',
 
     [Parameter(Mandatory = $false)]
     [string]$DotnetPath,
@@ -192,6 +208,11 @@ function Test-DotNetInstalled {
     Write-Host "dotnet host: $dotnetHost"
     if (-not (Test-HostHasRelease $dotnetHost $MajorVersion $Type)) { return $false }
 
+    if ($script:Launcher -eq 'AppHost') {
+        Write-Host 'The services start by their own executable (apphost), which finds this install through DOTNET_ROOT, the registered install location or Program Files, never the PATH. The PATH is not checked.'
+        return $true
+    }
+
     $launcher = Resolve-LauncherHost $script:LauncherDotnetPath
     if ($null -eq $launcher -or -not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
         Write-Host "No dotnet on the PATH: the services' start commands (dotnet <App>.dll) could not find one. The installer adds the x64 install to the machine PATH."
@@ -251,6 +272,7 @@ function Install-DotNetRuntime {
 Write-Host "============================================"
 Write-Host ".NET $DotNetMajorVersion Installation Script"
 Write-Host "Runtime Type: $RuntimeType"
+Write-Host "Launcher: $Launcher"
 Write-Host "============================================"
 
 # Check if already installed
