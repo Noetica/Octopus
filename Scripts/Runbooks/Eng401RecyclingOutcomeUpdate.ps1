@@ -371,18 +371,21 @@ try {
         Database = $connection.Database; Mode = $Mode; Scanned = $plan.Counts
         CatalogueRowNeeded = $plan.NeedsCatalogueRow; SkippedConfigurations = $plan.Skipped
     } | ConvertTo-Json -Compress))
-    foreach ($edit in $plan.Edits) {
+    $editsToWrite = @(Get-EditsToWrite $plan)
+    foreach ($edit in $editsToWrite) {
         Write-Host ('Ruleset: ' + ($edit | Select-Object Id, Name, Matching, Changed, HasDraft, DraftMatching, DraftChanged |
             ConvertTo-Json -Compress))
     }
 
     if ($Mode -eq 'Apply') {
         Write-Host 'Before resuming campaigns, verify each receiving Recycling instance has reloaded the migrated rulesets.'
-        if ((Get-EditsToWrite $plan).Count -eq 0 -and !$plan.NeedsCatalogueRow) {
-            Write-Host 'No recycling ruleset or catalogue changes are needed.'
-            return
-        }
+    }
+    if ($editsToWrite.Count -eq 0 -and !$plan.NeedsCatalogueRow) {
+        Write-Host 'No recycling ruleset or catalogue changes are needed.'
+        return
+    }
 
+    if ($Mode -eq 'Apply') {
         # Re-read under serializable isolation so assignments, rulesets, and drafts stay stable through commit.
         $transaction = $connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
         try {
