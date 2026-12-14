@@ -11,11 +11,26 @@
     legacy line has to be gone before that first deploy.
 
     Checks first. If any fails, nothing is changed:
+      - The Control Program is running on this machine: it writes the time of day to TOD under its
+        ControlPanel key once a second. It is what stops the legacy CallLogger and reloads the
+        service list for this runbook, and the deploy's registration script refuses to run without
+        it, so without it the legacy line would be retired for nothing.
+      - The INF is one the Control Program reads as the deploy's registration script
+        (add-api-to-synthesys-inf.ps1) reads it: single-byte or UTF-8 text, no bare carriage return
+        as a line ending, no line over 1,023 bytes (the legacy line counted with the ';' this
+        runbook adds) and no Ctrl-Z before the end of [System Services]. The registration script
+        refuses such a file, so retiring legacy from it would leave the tenant with no logger.
       - [CallLogger] InsertMethod is unset, blank or BulkClass. The new worker ports only BulkClass
         and refuses to start on any other value, so a tenant set to BulkFiles or InsertStatement
         keeps the legacy CallLogger: the runbook stops and names the value it found.
       - [System] TenantName is set, non-blank and plain ASCII. The worker's PhUtilDotNetCore refuses
         to start otherwise (ENG-1133), which would leave the tenant with no CallLogger at all.
+      - [System] Server names this machine as the primary Synthesys server: upper-cased, it starts
+        with \\<this machine>\ (ServiceManager.cpp, LoadServiceList), where this machine is the
+        name the Control Program uses, the registry value MachineNameToUse. The Control Program reads
+        [System Services] only on the primary, so the legacy CallLogger listed there runs on the
+        primary and the deploy registers the new worker there. On any other machine this runbook
+        would stop nothing and edit the primary's line, so it refuses and names the primary.
       - An x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x with no prerelease suffix) is
         installed where the worker's apphost will look for it: DOTNET_ROOT if set, else the x64
         install location the installer registers under HKLM\SOFTWARE\dotnet\Setup, else
@@ -35,9 +50,11 @@
         (add-api-to-synthesys-inf.ps1) finds the section by the same rule, so an indented or
         differently cased header is refused: the Control Program does not read it and the new
         worker could not be registered into it, which would leave the tenant with no logger.
-      - No server-specific [<server> System Services] section of the INF, which the Control Program
-        also loads on the machine it names, holds an active CallLogger line of either kind. This
-        runbook edits only [System Services], so such a line is refused with the section named.
+      - No server-specific [<server> System Services] section of the INF holds an active CallLogger
+        line of either kind. The Control Program loads such a section for each [Servers] ServerN
+        that names this machine, compared without case, spelt as ServerN spells it, so every such
+        spelling is checked, and the machine name itself. This runbook edits only [System Services],
+        so such a line is refused with the section named.
       - The new worker's StartCallLogger.bat entry is not already active, in the INF or in the
         Control Program. If it is, the cutover order was not followed. The Control Program stops a
         service by its window title, which both entries share, so the runbook refuses rather than
@@ -48,9 +65,9 @@
       1. Stops the legacy CallLogger through the Control Program: a Stop request for the
          ServicesManager entry whose executable is CallLogger.exe, never by name, because the new
          worker's entry is also named CallLogger (its executable is StartCallLogger.bat). Waits until
-         the entry reads Stopped. No such entry is a warning, not a stop: the Control Program may not
-         be running, and the worker's Global\CallLogger mutex keeps the two from running together in
-         any case.
+         the entry reads Stopped. No such entry is a warning, not a stop: the Control Program is
+         running (checked first) but does not manage that line, and the worker's Global\CallLogger
+         mutex keeps the two from running together in any case.
       2. Comments the legacy line out with ';'. The INF is changed the same way as
          Write-OctopusVariablesToInf.ps1 changes it (DEF-323): every other line keeps its exact bytes
          and its own line ending, a byte order mark is kept, and the file is replaced through a staged
@@ -85,8 +102,15 @@
     host must report x64.
 
 .PARAMETER ServerName
-    The machine whose [<server> System Services] section the Control Program also loads. Defaults
-    to this computer's name; the tests pass their own.
+    This machine's name as the Control Program knows it, compared with [System] Server and with
+    the [Servers] ServerN values. By default it is read as the Control Program reads it (params.cpp,
+    MachineName): the registry value MachineNameToUse under -SynthesysKeyPath, which the Control
+    Program requires at start-up, 32-bit view first; the computer name only when that value is not
+    there. The tests pass their own.
+
+.PARAMETER SynthesysKeyPath
+    The registry key holding MachineNameToUse. Defaults to the live key; the tests point it at a
+    key under HKCU.
 
 .PARAMETER MutexName
     The named mutex every CallLogger holds while it runs. Defaults to Global\CallLogger; the tests
@@ -121,8 +145,11 @@ param(
     [string]$DotnetPath,
 
     [Parameter(Mandatory = $false)]
+    [string]$ServerName,
+
+    [Parameter(Mandatory = $false)]
     [ValidateNotNullOrEmpty()]
-    [string]$ServerName = $env:COMPUTERNAME,
+    [string]$SynthesysKeyPath = 'HKLM:\SOFTWARE\Noetica\Synthesys',
 
     [Parameter(Mandatory = $false)]
     [ValidateNotNullOrEmpty()]
@@ -395,19 +422,28 @@ $servicesSection = 'System Services'
 # line being a header, as in AddTalkdeskBranding.ps1.
 $headerPattern = '^[ \t]*\[([^\]]*)\]'
 
+# Trim($trimChars) removes what CString::Trim removes (space, tab, vertical tab, form feed, CR and
+# LF) and nothing else: in the Latin-1 text .NET's own whitespace set would also take bytes 85 and
+# A0, which are other characters in Windows-1252. The Control Program trims service lines and
+# their fields this way (ServiceManager.cpp EnumerateServices, SynthesysService.cpp
+# ParseServiceDescriptor), so a line it reads as a CallLogger.exe line is read as one here.
+$trimChars = [char[]]" `t`v`f`r`n"
+
 # --- INF helpers ---------------------------------------------------------------------------------
 
 function Get-LeafName([string]$Text) {
-    # The file name of an executable field, with or without a folder, trimmed.
-    $trimmed = $Text.Trim([char[]]" `t")
+    # The file name of an executable field, with or without a folder, trimmed as the Control
+    # Program trims the field.
+    $trimmed = $Text.Trim($trimChars)
     $cut = $trimmed.LastIndexOfAny([char[]]'\/')
     if ($cut -ge 0) { return $trimmed.Substring($cut + 1) }
     return $trimmed
 }
 
 function Test-ActiveLine([string]$Text) {
-    # A line that is neither blank nor a ; comment.
-    return ($Text -notmatch '^[ \t]*$') -and ($Text -notmatch '^[ \t]*;')
+    # A line that is neither blank nor a ; comment, once trimmed as the Control Program trims it.
+    $trimmed = $Text.Trim($trimChars)
+    return ($trimmed.Length -gt 0) -and ($trimmed[0] -ne ';')
 }
 
 function Find-Section($Lines, [string]$Name) {
@@ -437,7 +473,6 @@ function Find-ServicesSection($Lines, [string]$Name) {
     # trimmed as CString::Trim trims (space, tab, vertical tab, form feed, CR, LF), starts with [
     # and holds ] (IsSection). Its header index and the index of its last line, or $null.
     $header = "[$Name]"
-    $trimChars = [char[]]" `t`v`f`r`n"
     $start = -1
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         if ($Lines[$i].Text.StartsWith($header, [StringComparison]::Ordinal)) { $start = $i; break }
@@ -473,6 +508,25 @@ function Get-SectionValue($Lines, $Section, [string]$Key) {
                 return $value.Substring(1, $value.Length - 2)
             }
             return $value
+        }
+    }
+    return $null
+}
+
+function Get-ControlProgramProp($Lines, [string]$Section, [string]$Key) {
+    # A value as the Control Program reads it (ServiceManager.cpp, LookupSectionProp): the section
+    # found by the LookupServiceSection rule (Find-ServicesSection), then the first line before the
+    # next section whose text up to '=' trims to the key, in that case; the rest, trimmed. A line
+    # starting with an apostrophe is skipped, as there. $null when there is none.
+    $found = Find-ServicesSection $Lines $Section
+    if ($null -eq $found) { return $null }
+    for ($i = $found.Start + 1; $i -le $found.End; $i++) {
+        $text = $Lines[$i].Text
+        if ($text.Length -eq 0 -or $text[0] -eq "'") { continue }
+        $cut = $text.IndexOf('=')
+        if ($cut -le 0) { continue }
+        if ([string]::Equals($text.Substring(0, $cut).Trim($trimChars), $Key, [StringComparison]::Ordinal)) {
+            return $text.Substring($cut + 1).Trim($trimChars)
         }
     }
     return $null
@@ -532,6 +586,19 @@ function Get-EntriesByExecutable([string]$Path, [string]$Executable) {
 
 function Get-LegacyEntries([string]$Path) {
     return Get-EntriesByExecutable $Path $legacyExecutable
+}
+
+function Get-ControlProgramValue([string]$Path, [string]$Name) {
+    # One value under the ControlPanel key, or $null when the key or the value does not exist.
+    if ($Path -like 'HKLM:\*') {
+        $key = Open-ControlProgramKey $Path
+        if ($null -eq $key) { return $null }
+        try { return $key.GetValue($Name) }
+        finally { $key.Dispose() }
+    }
+    $item = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    return $item.$Name
 }
 
 function Test-RequestPending([string]$Path) {
@@ -623,6 +690,56 @@ function Wait-ForCallLoggerExit([datetime]$Deadline) {
     return $true
 }
 
+# --- This machine's name, as the Control Program knows it -------------------------------------------
+
+# The Control Program's MachineName() (params.cpp) is the registry value MachineNameToUse under
+# SOFTWARE\Noetica\Synthesys, which it requires at start-up (check_machine_name_to_use), not the
+# computer name. It reads the key without KEY_WOW64_64KEY, so a 32-bit build sees the 32-bit view:
+# that view is read first, then the 64-bit one. The computer name is the fallback when neither
+# holds the value.
+function Get-MachineNameToUse([string]$Path) {
+    if ($Path -like 'HKLM:\*') {
+        foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            try {
+                $key = $hive.OpenSubKey($Path.Substring('HKLM:\'.Length))
+                if ($null -eq $key) { continue }
+                try {
+                    $value = [string]$key.GetValue('MachineNameToUse')
+                    if (-not [string]::IsNullOrEmpty($value)) { return $value }
+                }
+                finally { $key.Dispose() }
+            }
+            finally { $hive.Dispose() }
+        }
+        return $null
+    }
+    $item = Get-ItemProperty -LiteralPath $Path -Name 'MachineNameToUse' -ErrorAction SilentlyContinue
+    if ($null -eq $item -or [string]::IsNullOrEmpty([string]$item.MachineNameToUse)) { return $null }
+    return [string]$item.MachineNameToUse
+}
+
+if ([string]::IsNullOrEmpty($ServerName)) {
+    $ServerName = Get-MachineNameToUse $SynthesysKeyPath
+    if ([string]::IsNullOrEmpty($ServerName)) {
+        $ServerName = $env:COMPUTERNAME
+        Write-Host "MachineNameToUse is not set under ${SynthesysKeyPath}: this machine is taken to be $ServerName, its computer name."
+    }
+    else {
+        Write-Host "This machine is $ServerName to the Control Program (MachineNameToUse)."
+    }
+}
+
+# --- The Control Program ----------------------------------------------------------------------------
+
+# The Control Program writes the time of day to TOD under its ControlPanel key once a second. It is
+# what stops the legacy CallLogger and reloads the service list below, and the deploy's registration
+# script refuses to run without it, so without it the legacy line would be retired for nothing. Stop
+# here, before anything is read or changed.
+if ($null -eq (Get-ControlProgramValue $ControlPanelPath 'TOD')) {
+    throw "The Control Program writes no TOD value under $ControlPanelPath, so it is not running on this machine (or is a build that does not write one). It stops the legacy CallLogger and reloads the service list for this runbook, and the deploy's registration script refuses to run without it. Start the Control Program, then run this runbook again. Nothing was changed."
+}
+
 # --- Read the INF -----------------------------------------------------------------------------------
 
 # An explicit or default path is literal. Only Noetica.Inf may be a wildcard.
@@ -659,9 +776,10 @@ catch {
     throw "Could not read INF file ${infFile}: $(Get-ExceptionText $_) Nothing was changed."
 }
 
-# Hold the file as Latin-1 text, which maps each byte to one character and back unchanged, so every
-# line this script does not touch keeps its exact bytes. A UTF-16 or UTF-32 file is decoded as itself
-# and its BOM restored. A UTF-8 BOM is kept aside. Check four-byte BOMs before UTF-16 (DEF-323).
+# The Control Program (ServiceManager::LoadInfFile) skips a BOM and then reads the file with a
+# narrow fgets, so a UTF-16 or UTF-32 INF is not one it can read a section from, and the deploy's
+# registration script refuses it for that reason. Retiring legacy from one would leave the tenant
+# with no logger, so it is refused here first. Check four-byte BOMs before UTF-16 (DEF-323).
 $prefix = [BitConverter]::ToString($fileBytes, 0, [Math]::Min(4, $fileBytes.Length))
 $codePage = switch -Wildcard ($prefix) {
     'FF-FE-00-00' { 12000; break }
@@ -670,26 +788,22 @@ $codePage = switch -Wildcard ($prefix) {
     'FF-FE*'      { 1200; break }
     'FE-FF*'      { 1201; break }
 }
+if ($codePage -and $codePage -ne 65001) {
+    throw "INF file ${infFile} is UTF-16 or UTF-32 (byte order mark $prefix). The Control Program reads synthesys.inf as single-byte text and cannot read a service section from it, so the deploy's registration script refuses the file and the new worker could not be registered. Save the file as ANSI or UTF-8, then run this runbook again. Nothing was changed."
+}
+# Hold the file as Latin-1 text, which maps each byte to one character and back unchanged, so every
+# line this script does not touch keeps its exact bytes. A UTF-8 BOM is kept aside.
 $carrier = [System.Text.Encoding]::GetEncoding(28591)
 $preamble = [byte[]]@()
 if ($codePage -eq 65001) {
     $preamble = [byte[]](0xEF, 0xBB, 0xBF)
 }
-elseif ($codePage) {
-    $carrier = [System.Text.Encoding]::GetEncoding($codePage, [System.Text.EncoderFallback]::ExceptionFallback, [System.Text.DecoderFallback]::ExceptionFallback)
-    $preamble = $carrier.GetPreamble()
-}
 # Single-byte and UTF-8 INF text never holds a NUL byte. One means UTF-16 or UTF-32 without a
-# BOM, which would be read as Latin-1 and have single-byte lines spliced into it.
-if ((-not $codePage -or $codePage -eq 65001) -and [System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
-    throw "INF file ${infFile} holds NUL bytes: it looks like UTF-16 or UTF-32 without a byte order mark. Nothing was changed."
+# BOM, which the Control Program cannot read either.
+if ([System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
+    throw "INF file ${infFile} holds NUL bytes: it looks like UTF-16 or UTF-32 without a byte order mark, which the Control Program cannot read. Nothing was changed."
 }
-try {
-    $body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
-}
-catch {
-    throw "INF file ${infFile} is not valid $($carrier.WebName). Nothing was changed."
-}
+$body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
 
 # Split into lines, keeping each line's own ending. A final empty piece with no ending is not a line.
 $lines = New-Object System.Collections.ArrayList
@@ -700,6 +814,20 @@ foreach ($match in [regex]::Matches($body, "\r\n|\n|\r")) {
 }
 if ($position -lt $body.Length) {
     [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position); Ending = '' })
+}
+
+# The deploy's registration script refuses an INF the Control Program would not read line for line
+# as the scripts do: fgets ends a line at LF only, so a bare CR is part of the line before it and a
+# header after one is not at column one; and fgets reads at most 1,023 bytes of a line at a time
+# (ServiceManager::LoadInfFile), so a longer line reaches the Control Program as several lines.
+# Retiring legacy from such a file would leave the tenant with no logger, so it is refused here too.
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Ending -eq "`r") {
+        throw "INF file ${infFile} holds a bare carriage return as a line ending (line $($i + 1)). The Control Program reads lines up to a line feed only, so the deploy's registration script refuses the file and the new worker could not be registered. Convert the file's line endings to CRLF, then run this runbook again. Nothing was changed."
+    }
+    if ($lines[$i].Text.Length -gt 1023) {
+        throw "Line $($i + 1) of INF file ${infFile} is $($lines[$i].Text.Length) bytes long. The Control Program reads at most 1,023 bytes of a line at a time, so the deploy's registration script refuses the file and the new worker could not be registered. Shorten that line, then run this runbook again. Nothing was changed."
+    }
 }
 
 # --- Checks: nothing is changed if one fails ----------------------------------------------------------
@@ -725,6 +853,25 @@ if ($tenantName -match '[^\x20-\x7E]') {
     throw "[System] TenantName in $infFile is not plain ASCII. The new statistics worker refuses to start on it (ENG-1133). Correct it, then run this runbook again. Nothing was changed."
 }
 Write-Host "[System] TenantName is $tenantName."
+
+# 2b. This machine is the primary Synthesys server. The Control Program reads [System Services] only
+#     when [System] Server, upper-cased, starts with \\<this machine>\ (ServiceManager.cpp,
+#     LoadServiceList); on any other machine it reads only [<server> System Services]. The legacy
+#     CallLogger listed in [System Services] runs on the primary and the deploy registers the new
+#     worker there, so on a secondary this runbook would stop nothing and edit the primary's line.
+#     The value is read as the Control Program reads it: from a [System] header at column one.
+$serverValue = Get-ControlProgramProp $lines 'System' 'Server'
+if ([string]::IsNullOrEmpty($serverValue)) {
+    throw "[System] Server is not set in $infFile (read from a [System] header at column one, as the Control Program reads it), so the Control Program on this machine reads no [$servicesSection] and the deploy could not register the new worker there. Set it to the share the Control Program reads the INF from (\\$ServerName\Synthesys\), then run this runbook again. Nothing was changed."
+}
+$serverUpper = $serverValue.ToUpperInvariant()
+if (-not $serverUpper.StartsWith("\\$($ServerName.ToUpperInvariant())\", [StringComparison]::Ordinal)) {
+    $primary = $serverUpper.TrimStart([char]'\')
+    $cut = $primary.IndexOf([char]'\')
+    if ($cut -ge 0) { $primary = $primary.Substring(0, $cut) }
+    throw "[System] Server in $infFile is $serverValue, so the primary Synthesys server is $primary, not this machine ($ServerName). The Control Program reads [$servicesSection] only on the primary, so the legacy CallLogger listed there runs on $primary, and this runbook would stop nothing here and edit the primary's line. Run this runbook on $primary. Nothing was changed."
+}
+Write-Host "[System] Server is ${serverValue}: this machine is the primary server."
 
 # 3. An x64 release .NET 10 runtime where the worker's apphost will look: DOTNET_ROOT, the x64
 #    install location the installer registers, then Program Files\dotnet. The PATH is not consulted:
@@ -792,20 +939,55 @@ if ($null -eq $services) {
     }
     throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
 }
+
+# The Control Program opens the INF in text mode (fopen "rt"), so the first Ctrl-Z (0x1A) ends the
+# file for it. A line at or after one is never read, and the deploy's registration script refuses a
+# Ctrl-Z before the end of [System Services], so it is refused here too.
+$ctrlZ = $body.IndexOf([char]0x1A)
+if ($ctrlZ -ge 0) {
+    $sectionEnd = 0
+    for ($i = 0; $i -le $services.End; $i++) { $sectionEnd += $lines[$i].Text.Length + $lines[$i].Ending.Length }
+    if ($ctrlZ -lt $sectionEnd) {
+        throw "INF file ${infFile} holds a Ctrl-Z byte (0x1A) before the end of [$servicesSection]. The Control Program reads the file in text mode and stops at that byte, so the deploy's registration script refuses the file and the new worker could not be registered. Remove the byte, then run this runbook again. Nothing was changed."
+    }
+}
+
 $legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
 $newExecutable = 'StartCallLogger.bat'
 $newLines = @(Get-ServiceLines $lines $services $newExecutable)
 $newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
 
-# The Control Program also loads [<server> System Services] on the machine it names. This runbook
-# edits only [System Services], so a CallLogger line of either kind there is refused by name. The
-# section is looked up by the same rule (LookupServiceSection), so one the Control Program does not
-# read is not refused.
-$serverSection = Find-ServicesSection $lines "$ServerName $servicesSection"
-if ($null -ne $serverSection) {
+# The ';' this runbook adds makes the legacy line one byte longer. Past 1,023 bytes the Control
+# Program would read it as two lines and the deploy's registration script would refuse the file.
+foreach ($i in $legacyLines) {
+    if ($lines[$i].Text.Length + 1 -gt 1023) {
+        throw "Line $($i + 1) of INF file ${infFile}, the legacy $legacyExecutable line, is $($lines[$i].Text.Length) bytes long. With the ';' this runbook adds it would pass the 1,023 bytes the Control Program reads of a line at a time, and the deploy's registration script would refuse the file. Shorten that line, then run this runbook again. Nothing was changed."
+    }
+}
+
+# The Control Program also loads [<server> System Services] for each [Servers] ServerN that names
+# this machine, compared without case, with the header spelt as ServerN spells it (ServiceManager.cpp,
+# LoadServiceList; NoServers is read as atoi reads it). This runbook edits only [System Services], so
+# a CallLogger line of either kind in such a section is refused by name. Each section is looked up by
+# the Control Program's rule (LookupServiceSection), so one it does not read is not refused. The
+# machine's own spelling is checked as well.
+$serverSpellings = New-Object System.Collections.Generic.List[string]
+$serverSpellings.Add($ServerName)
+$serverCount = 0
+$noServers = Get-ControlProgramProp $lines 'Servers' 'NoServers'
+if ($null -ne $noServers -and $noServers -match '^[ \t]*([+-]?\d+)') { $serverCount = [int]$matches[1] }
+for ($n = 1; $n -le $serverCount; $n++) {
+    $spelling = Get-ControlProgramProp $lines 'Servers' "Server$n"
+    if ([string]::IsNullOrEmpty($spelling)) { continue }
+    if (-not [string]::Equals($spelling, $ServerName, [StringComparison]::OrdinalIgnoreCase)) { continue }
+    if (-not $serverSpellings.Contains($spelling)) { $serverSpellings.Add($spelling) }
+}
+foreach ($spelling in $serverSpellings) {
+    $serverSection = Find-ServicesSection $lines "$spelling $servicesSection"
+    if ($null -eq $serverSection) { continue }
     foreach ($executable in @($legacyExecutable, $newExecutable)) {
         if (@(Get-ServiceLines $lines $serverSection $executable).Count -gt 0) {
-            throw "[$ServerName $servicesSection] in $infFile has an active $executable line. This runbook edits only [$servicesSection], and a server-specific entry would start CallLogger again on the next reload. Comment that line out or move it to [$servicesSection] by hand, reload the services, then run this runbook again. Nothing was changed."
+            throw "[$spelling $servicesSection] in $infFile has an active $executable line. This runbook edits only [$servicesSection], and a server-specific entry would start CallLogger again on the next reload. Comment that line out or move it to [$servicesSection] by hand, reload the services, then run this runbook again. Nothing was changed."
         }
     }
 }
@@ -860,7 +1042,7 @@ if ($legacyLines.Count -eq 0) {
 
 $legacyEntries = @(Get-LegacyEntries $ServicesManagerPath)
 if ($legacyEntries.Count -eq 0) {
-    Write-Warning "No service with executable $legacyExecutable is listed under $ServicesManagerPath. The Control Program may not be running. Continuing: the new worker's Global\CallLogger mutex keeps the two from running together."
+    Write-Warning "No service with executable $legacyExecutable is listed under ${ServicesManagerPath}: the Control Program is running but does not manage that line (its service list may predate it). Continuing: the new worker's Global\CallLogger mutex keeps the two from running together, and the reload below re-reads the INF."
 }
 $stopPreviewed = $false
 foreach ($entry in $legacyEntries) {

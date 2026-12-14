@@ -7,8 +7,10 @@
     dotnet, and against its own registry keys under HKCU, never the live C:\Synthesys or the HKLM
     keys. A background job stands in for the Control Program: it takes requests from the ControlPanel
     key, marks a stopped service Stopped in the ServicesManager key, drops the legacy entry on a
-    reload, holds the CallLogger mutex (a Local\ name per site) while legacy "runs", and logs each
-    request it took. The identical copy of Write-InfFileSafely is checked by
+    reload, holds the CallLogger mutex (a Local\ name per site) while legacy "runs", writes TOD
+    after every check as the real one does, and logs each request it took. The fixture's
+    ControlPanel key carries a TOD value from the start (a Control Program leaves its last one
+    behind), except where a test removes it. The identical copy of Write-InfFileSafely is checked by
     Tests\Write-InfFileSafely.Tests.ps1.
 
         powershell -NoProfile -File .\Tests\RemoveLegacyCallLogger.Tests.ps1
@@ -47,8 +49,9 @@ $runtime8 = 'Microsoft.NETCore.App 8.0.22 [C:\Program Files\dotnet\shared\Micros
 
 function New-Site {
     # A temp folder with synthesys.inf holding $InfBytes and a fake dotnet that lists $Runtimes, plus
-    # registry keys under HKCU holding $Services (id -> value) and an empty ControlPanel key.
-    param([byte[]]$InfBytes, [hashtable]$Services, [string[]]$Runtimes, [switch]$NoServicesKey, [string]$DotnetFolder = '', [string]$Architecture = 'x64')
+    # registry keys under HKCU holding $Services (id -> value) and a ControlPanel key holding a TOD
+    # value (none with -NoTod: a Control Program that never ran there).
+    param([byte[]]$InfBytes, [hashtable]$Services, [string[]]$Runtimes, [switch]$NoServicesKey, [string]$DotnetFolder = '', [string]$Architecture = 'x64', [switch]$NoTod)
     if ($null -eq $Services) { $Services = @{ $legacyId = $legacyValue; $otherId = $otherValue } }
     if ($null -eq $Runtimes) { $Runtimes = @($runtime8, $runtime10) }
     $id = [guid]::NewGuid().ToString('N')
@@ -69,6 +72,7 @@ function New-Site {
     $control = "$key\ControlPanel"
     $servicesKey = "$key\ServicesManager"
     New-Item -Path $control -Force | Out-Null
+    if (-not $NoTod) { New-ItemProperty -LiteralPath $control -Name 'TOD' -Value '09:00:00' -PropertyType String | Out-Null }
     if (-not $NoServicesKey) {
         New-Item -Path $servicesKey -Force | Out-Null
         foreach ($entry in $Services.GetEnumerator()) {
@@ -123,6 +127,7 @@ function Start-FakeControlProgram {
         $held = $null
         if ($mutexMode -ne 'None') { $held = New-Object System.Threading.Mutex($false, $mutexName) }
         $end = (Get-Date).AddSeconds($seconds)
+        $tick = 0
         while ((Get-Date) -lt $end) {
             $item = Get-ItemProperty -LiteralPath $control -Name 'Request' -ErrorAction SilentlyContinue
             if ($null -ne $item) {
@@ -160,6 +165,8 @@ function Start-FakeControlProgram {
                     Remove-ItemProperty -LiteralPath $control -Name 'Request'
                 }
             }
+            $tick++
+            Set-ItemProperty -LiteralPath $control -Name 'TOD' -Value ((Get-Date).ToString('HH:mm:ss') + ".$tick")
             Start-Sleep -Milliseconds 100
         }
         if ($null -ne $held) { $held.Dispose() }
@@ -169,19 +176,23 @@ function Start-FakeControlProgram {
 function Invoke-Runbook {
     # Runs the runbook on $Site with a fake Control Program (unless -NoControlProgram). Returns the
     # error, or $null on success, and the warnings.
-    param($Site, [string]$Behaviour = 'Normal', [string]$Mutex = 'UntilStop', [switch]$WhatIf, [switch]$UseOctopusVariable, [int]$Timeout = 20, [string]$DotnetPath, [switch]$NoControlProgram)
+    # -ResolveServerName leaves -ServerName out, so the runbook reads MachineNameToUse from the
+    # site's key (-SynthesysKeyPath) as it reads the live one.
+    param($Site, [string]$Behaviour = 'Normal', [string]$Mutex = 'UntilStop', [switch]$WhatIf, [switch]$UseOctopusVariable, [int]$Timeout = 20, [string]$DotnetPath, [switch]$NoControlProgram, [switch]$ResolveServerName)
     if (-not $DotnetPath) { $DotnetPath = $Site.Dotnet }
     $job = $null
     if (-not $NoControlProgram) { $job = Start-FakeControlProgram $Site $Behaviour $Mutex }
+    $server = @{ ServerName = 'TESTSRV' }
+    if ($ResolveServerName) { $server = @{ SynthesysKeyPath = $Site.Key } }
     $err = $null
     $warnings = @()
     try {
         if ($UseOctopusVariable) {
             $OctopusParameters = @{ 'Noetica.Inf' = $Site.Inf }
-            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -ServerName 'TESTSRV' -StopTimeoutSeconds $Timeout -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
+            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex @server -StopTimeoutSeconds $Timeout -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
         }
         else {
-            & $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex -ServerName 'TESTSRV' -StopTimeoutSeconds $Timeout -WhatIf:$WhatIf -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
+            & $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $DotnetPath -MutexName $Site.Mutex @server -StopTimeoutSeconds $Timeout -WhatIf:$WhatIf -WarningVariable warnings -WarningAction SilentlyContinue 6>$null | Out-Null
         }
     }
     catch { $err = $_ }
@@ -205,7 +216,10 @@ $legacyLine = 'CallLogger.exe,CallLogger,Populates the Phoenix_Statistics table 
 $newLine = 'StartCallLogger.bat,CallLogger,CallLogger,30'
 $telephonyLine = 'Telephony.exe,Telephony,Telephony engine,10'
 $historyLine = 'HistoryLogger.exe,HistoryLogger,Writes CRM history,40'
-$systemLines = @('TenantName=Contoso', 'HybridDialler=no')
+# [System] Server names the primary server's share; the Control Program reads [System Services]
+# only on the machine it names, and the tests run as TESTSRV.
+$serverLine = 'Server=\\TESTSRV\Synthesys\'
+$systemLines = @('TenantName=Contoso', $serverLine, 'HybridDialler=no')
 $callLoggerLines = @(';InsertMethod=BulkFiles', 'BulkLockTimeout=30000')
 
 $typical = New-Inf $systemLines $callLoggerLines @($telephonyLine, $legacyLine, $historyLine)
@@ -371,7 +385,7 @@ Remove-Site $site
 #     server's section is not this machine's and is ignored.
 #     A server section the Control Program does not read (indented) is ignored too.
 foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; Indent = '  '; Line = $legacyLine; Fails = $false })) {
-    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "$($case.Indent)[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
+    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "$($case.Indent)[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
     $site = New-Site $in
     $r = Invoke-Runbook $site
     if ($case.Fails) {
@@ -387,9 +401,9 @@ foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, 
 
 # 7. The legacy executable given with a folder, in a file with LF endings, a Windows-1252 byte and
 #    no final newline: only that line changes.
-$in = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,
+$in = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, $serverLine, $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,
     '  C:\Synthesys\bin\CallLogger.exe , CallLogger , Populates the table , 40', $LF, $historyLine)
-$expected = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,
+$expected = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, $serverLine, $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,
     ';  C:\Synthesys\bin\CallLogger.exe , CallLogger , Populates the table , 40', $LF, $historyLine)
 $site = New-Site $in
 $r = Invoke-Runbook $site
@@ -399,8 +413,8 @@ Remove-Site $site
 # 7b. The section is found as the Control Program finds it (LookupServiceSection), the rule the
 #     deploy's registration script uses too: [System Services] at column one, in that case, text
 #     after the bracket allowed. A header with trailing text is the section.
-$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services] ; services', $CRLF, $legacyLine, $CRLF)
-$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services] ; services', $CRLF, ";$legacyLine", $CRLF)
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services] ; services', $CRLF, $legacyLine, $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services] ; services', $CRLF, ";$legacyLine", $CRLF)
 $site = New-Site $in
 $r = Invoke-Runbook $site
 Assert-Bytes 'Header with trailing text: accepted, legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
@@ -410,7 +424,7 @@ Remove-Site $site
 # 7c. An indented or differently cased header is not one the Control Program reads, so the new
 #     worker could not be registered into it: refused before anything is stopped.
 foreach ($case in @(@{ Label = 'indented'; Header = '  [System Services]' }, @{ Label = 'lower-case'; Header = '[system services]' })) {
-    $in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $case.Header, $CRLF, $legacyLine, $CRLF)
+    $in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $case.Header, $CRLF, $legacyLine, $CRLF)
     $site = New-Site $in
     $r = Invoke-Runbook $site
     Check "Header $($case.Label): refused" ($null -ne $r.Error -and "$($r.Error)" -like '*not at column one in that case*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
@@ -420,8 +434,8 @@ foreach ($case in @(@{ Label = 'indented'; Header = '  [System Services]' }, @{ 
 
 # 7d. An indented header ahead of the real one is skipped, as the Control Program skips it: only
 #     the legacy line under the real header is commented out.
-$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '  [System Services]', $CRLF, '; old layout', $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF)
-$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '  [System Services]', $CRLF, '; old layout', $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF)
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '  [System Services]', $CRLF, '; old layout', $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '  [System Services]', $CRLF, '; old layout', $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF)
 $site = New-Site $in
 $r = Invoke-Runbook $site
 Assert-Bytes 'Indented header before the real one: skipped, legacy line under the real header commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
@@ -429,8 +443,8 @@ Remove-Site $site
 
 # 8. A UTF-8 BOM is kept and none is added.
 $bom = [byte[]](0xEF, 0xBB, 0xBF)
-$in = ConvertTo-Bytes (@($bom) + @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF))
-$expected = ConvertTo-Bytes (@($bom) + @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF))
+$in = ConvertTo-Bytes (@($bom) + @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF))
+$expected = ConvertTo-Bytes (@($bom) + @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF))
 $site = New-Site $in
 $r = Invoke-Runbook $site
 Assert-Bytes 'UTF-8 BOM kept' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
@@ -473,8 +487,8 @@ Check 'Mutex held after Stopped: fails and says the INF is unchanged' ($null -ne
 Check 'Mutex held after Stopped: INF unchanged, no reload' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId")
 Remove-Site $site
 
-# 12. No ServicesManager key (the Control Program lists nothing): a warning, the line is still
-#     commented out and the reload is still requested, provided no legacy process is running.
+# 12. No ServicesManager key (the Control Program runs but lists nothing): a warning, the line is
+#     still commented out and the reload is still requested, provided no legacy process is running.
 #     With the mutex held, an unregistered legacy is running: the INF is not touched.
 $site = New-Site $typical -NoServicesKey
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
@@ -485,7 +499,7 @@ Check 'No services key, legacy running: INF unchanged, nothing requested' ((Test
 Remove-Site $site
 $site = New-Site $typical -NoServicesKey
 $r = Invoke-Runbook $site -Mutex None
-Check 'No services key: runs with a warning' ($null -eq $r.Error -and $r.Warnings.Count -eq 1 -and $r.Warnings[0] -like '*Control Program may not be running*') "error: $($r.Error); warnings: $($r.Warnings -join ' | ')"
+Check 'No services key: runs with a warning' ($null -eq $r.Error -and $r.Warnings.Count -eq 1 -and $r.Warnings[0] -like '*does not manage that line*') "error: $($r.Error); warnings: $($r.Warnings -join ' | ')"
 Check 'No services key: line commented out, ReloadServices requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and ((Get-Requests $site) -join '|') -eq 'ReloadServices')
 Remove-Site $site
 
@@ -544,7 +558,7 @@ function Invoke-Child {
     # Windows PowerShell turns the child's stderr into a terminating error under Stop; the exit code
     # and output are what this test reads.
     $ErrorActionPreference = 'Continue'
-    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -StopTimeoutSeconds 20 -Confirm 2>&1 }
+    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -ServerName 'TESTSRV' -StopTimeoutSeconds 20 -Confirm 2>&1 }
     finally { $ErrorActionPreference = 'Stop' }
     return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = @($output | ForEach-Object { "$_" }) }
 }
@@ -557,6 +571,111 @@ $job = Start-FakeControlProgram $site 'Normal' 'UntilStop'
 try { $r = Invoke-Child $site @('Y', 'N') }
 finally { Stop-Job -Job $job; Remove-Job -Job $job -Force }
 Check 'Confirm, INF edit declined: non-zero exit, legacy Stopped, INF unchanged' ($r.ExitCode -ne 0 -and (($r.Output -join ' ') -like '*declined*') -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId") "exit $($r.ExitCode): $($r.Output -join ' | ')"
+Remove-Site $site
+
+# 19. The Control Program is not running (no TOD under its ControlPanel key): refused before the INF
+#     is read. It stops legacy and reloads for this runbook, and the deploy refuses without it too.
+$site = New-Site $typical -NoTod
+$r = Invoke-Runbook $site -NoControlProgram
+Check 'No TOD: fails naming the Control Program' ($null -ne $r.Error -and "$($r.Error)" -like '*writes no TOD value*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'No TOD: INF unchanged, nothing requested, legacy still Running' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $legacyId) -eq $legacyValue)
+Remove-Site $site
+
+# 20. [System] Server: the Control Program reads [System Services] only on the machine it names
+#     (upper-cased, \\<machine>\ at the start). A secondary is refused naming the primary, a missing
+#     value is refused, a padded value in another case for this machine is accepted.
+$in = New-Inf @('TenantName=Contoso', 'Server=\\Primary01\Synthesys\') $callLoggerLines @($legacyLine)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'Secondary server: refused naming the primary' ($null -ne $r.Error -and "$($r.Error)" -like '*primary Synthesys server is PRIMARY01, not this machine (TESTSRV)*' -and "$($r.Error)" -like '*Run this runbook on PRIMARY01*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Secondary server: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$in = New-Inf @('TenantName=Contoso') $callLoggerLines @($legacyLine)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'Server not set: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*[[]System[]] Server is not set*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Server not set: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$in = New-Inf @('TenantName=Contoso', 'Server = \\testsrv\synthesys\ ') $callLoggerLines @($legacyLine)
+$expected = New-Inf @('TenantName=Contoso', 'Server = \\testsrv\synthesys\ ') $callLoggerLines @(";$legacyLine")
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Assert-Bytes 'Server for this machine, padded and in another case: accepted, legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Remove-Site $site
+
+# 21. [<server> System Services] is loaded for each [Servers] ServerN naming this machine, compared
+#     without case, with the header spelt as ServerN spells it: that spelling is checked too. A
+#     ServerN naming another machine is not.
+foreach ($case in @(@{ Server1 = 'Testsrv'; Section = 'Testsrv'; Fails = $true }, @{ Server1 = 'OTHERSRV'; Section = 'Othersrv'; Fails = $false })) {
+    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF, '[Servers]', $CRLF, 'NoServers=2', $CRLF, "Server1=$($case.Server1)", $CRLF, 'Server2=SPARE', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "[$($case.Section) System Services]", $CRLF, $legacyLine, $CRLF))
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    if ($case.Fails) {
+        Check "ServerN spelling ($($case.Server1)): refused naming [$($case.Section) System Services]" ($null -ne $r.Error -and "$($r.Error)" -like "*[[]$($case.Section) System Services[]]*" -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+        Check "ServerN spelling ($($case.Server1)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    }
+    else {
+        Check "ServerN for another machine ($($case.Server1)): its section is ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
+    }
+    Remove-Site $site
+}
+
+# 22. A vertical tab before the executable: the Control Program trims it (CString::Trim) and reads a
+#     CallLogger.exe line, so the runbook does too, and puts its ';' before the byte.
+$vt = [string][char]0x0B
+$in = New-Inf $systemLines $callLoggerLines @($telephonyLine, "$vt$legacyLine", $historyLine)
+$expected = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$vt$legacyLine", $historyLine)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Assert-Bytes 'Vertical tab before the executable: read as the legacy line, commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Check 'Vertical tab: legacy stopped and services reloaded' (((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$((Get-Requests $site) -join '|')"
+Remove-Site $site
+
+# 23. An INF the deploy's registration script refuses is refused here first, before anything is
+#     stopped: UTF-16, a bare CR line ending, a line over 1,023 bytes anywhere, a legacy line the
+#     added ';' would take over 1,023 bytes, a Ctrl-Z before the end of [System Services]. A Ctrl-Z
+#     after the section is accepted, as the deploy accepts it.
+$utf16 = [System.Text.Encoding]::Unicode
+$utf16Inf = [byte[]]($utf16.GetPreamble() + $utf16.GetBytes("[System]`r`nTenantName=Contoso`r`n$serverLine`r`n[System Services]`r`n$legacyLine`r`n"))
+$legacy1023 = $legacyLine + ',' + ('y' * (1023 - $legacyLine.Length - 1))
+$infCases = @(
+    @{ Label = 'UTF-16'; Inf = $utf16Inf; Like = '*UTF-16 or UTF-32*' },
+    @{ Label = 'bare CR'; Inf = (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, "`r", '[System Services]', $CRLF, $legacyLine, $CRLF)); Like = '*bare carriage return*' },
+    @{ Label = '1,025-byte comment'; Inf = (New-Inf $systemLines @(';' + ('x' * 1024)) @($legacyLine)); Like = '*is 1025 bytes long*' },
+    @{ Label = '1,023-byte legacy line'; Inf = (New-Inf $systemLines $callLoggerLines @($legacy1023)); Like = "*With the ';' this runbook adds*" },
+    @{ Label = 'Ctrl-Z in the section'; Inf = (ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, 0x1A, $CRLF)); Like = '*Ctrl-Z*' }
+)
+foreach ($case in $infCases) {
+    $in = $case.Inf
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "INF the deploy refuses ($($case.Label)): fails" ($null -ne $r.Error -and "$($r.Error)" -like $case.Like -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "INF the deploy refuses ($($case.Label)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+$in = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, '[Trailer]', $CRLF, 0x1A)
+$expected = ConvertTo-Bytes @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF, '[Trailer]', $CRLF, 0x1A)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Assert-Bytes 'Ctrl-Z after the section: accepted, legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Remove-Site $site
+
+# 24. Without -ServerName the runbook takes this machine's name as the Control Program does: the
+#     registry value MachineNameToUse under the Synthesys key, or the computer name without one.
+$site = New-Site $typical
+New-ItemProperty -LiteralPath $site.Key -Name 'MachineNameToUse' -Value 'testsrv' -PropertyType String | Out-Null
+$r = Invoke-Runbook $site -ResolveServerName
+Assert-Bytes 'MachineNameToUse names this machine (another case): legacy retired' $typicalAfter ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Remove-Site $site
+$site = New-Site $typical
+New-ItemProperty -LiteralPath $site.Key -Name 'MachineNameToUse' -Value 'OTHERSRV' -PropertyType String | Out-Null
+$r = Invoke-Runbook $site -ResolveServerName
+Check 'MachineNameToUse names another machine: refused as a secondary' ($null -ne $r.Error -and "$($r.Error)" -like '*primary Synthesys server is TESTSRV, not this machine (OTHERSRV)*') "$($r.Error)"
+Check 'MachineNameToUse names another machine: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical
+$r = Invoke-Runbook $site -ResolveServerName
+Check 'No MachineNameToUse: the computer name is used' ($null -ne $r.Error -and "$($r.Error)" -like "*not this machine ($env:COMPUTERNAME)*") "$($r.Error)"
 Remove-Site $site
 
 if (Test-Path -Path $registryRoot) {
