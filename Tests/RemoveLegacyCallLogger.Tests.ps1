@@ -258,13 +258,24 @@ $site = New-Site $typicalAfter
 $r = Invoke-Runbook $site -WhatIf
 Check 'Retired, stale entry, WhatIf: nothing requested, entry kept' ($null -eq $r.Error -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $legacyId) -eq $legacyValue) "$($r.Error)"
 Remove-Site $site
-# After cutover the new worker holds the mutex: a no-op. A held mutex with no new entry is an
-# unregistered legacy process: refused.
+# After cutover the new worker holds the mutex: a no-op, but only when it is in place in full (its
+# StartCallLogger.bat line active in the INF and its entry Running). A Running entry without the
+# INF line proves nothing (Running is the window title, which legacy shares) and the Control Program
+# could not restart the worker: refused with the process-path check. A held mutex with no new entry
+# is an unregistered legacy process: refused.
+$cutOver = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$legacyLine", $newLine, $historyLine)
+$site = New-Site $cutOver -Services @{ $newId = $newValue; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, new worker in place and running: no-op' ($null -eq $r.Error -and (Get-Requests $site).Count -eq 0 -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $cutOver)) "$($r.Error)"
+Remove-Site $site
 $site = New-Site $typicalAfter -Services @{ $newId = $newValue; $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
-Check 'Retired, new worker running: no-op' ($null -eq $r.Error -and (Get-Requests $site).Count -eq 0) "$($r.Error)"
+Check 'Retired, new entry Running but no INF line, mutex held: fails naming the process check' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place in full*0 active StartCallLogger.bat line(s)*' -and "$($r.Error)" -like '*Get-Process CallLogger*') "$($r.Error)"
+Check 'Retired, new entry Running but no INF line: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 $site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
@@ -283,14 +294,14 @@ $site = New-Site $typicalAfter -Services @{ $newId = $stoppedNew; $otherId = $ot
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
-Check 'Retired, new entry Stopped but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*none Running*') "$($r.Error)"
+Check 'Retired, new entry Stopped but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place in full*0 Running*') "$($r.Error)"
 Remove-Site $site
 $in = New-Inf $systemLines $callLoggerLines @($telephonyLine, $newLine, ";$legacyLine", $historyLine)
 $site = New-Site $in -Services @{ $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
-Check 'Retired, new INF line only but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*none Running*') "$($r.Error)"
+Check 'Retired, new INF line only but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place in full*0 Running*') "$($r.Error)"
 Remove-Site $site
 
 # 3. InsertMethod: only an unset, blank or BulkClass tenant is cut over. Quotes are stripped as

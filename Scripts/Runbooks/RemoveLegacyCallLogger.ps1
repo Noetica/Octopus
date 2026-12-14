@@ -41,9 +41,12 @@
         legacy entry the Control Program still lists is reloaded away.
       - No CallLogger process is left running once the Control Program has stopped legacy. Every
         CallLogger, legacy or new, holds the Global\CallLogger mutex for its lifetime, so a mutex
-        still held after the stop, or on a retired tenant whose new worker is not active, means a
-        legacy process the Control Program does not list: the runbook fails and says so rather than
-        comment the line out under a running legacy.
+        still held after the stop means a legacy process the Control Program does not list: the
+        runbook fails and says so rather than comment the line out under a running legacy. On a
+        retired tenant a held mutex counts as the new worker only when it is in place in full: an
+        active StartCallLogger.bat line in [System Services] and that entry reported Running.
+        Running comes from the window title, which legacy shares, so without the line the runbook
+        fails and names the process-path check for the operator to make.
       - The INF has a [System Services] header the Control Program reads: a line that starts with
         [System Services] at column one, in that case; text after the bracket is allowed
         (ServiceManager.cpp, LookupServiceSection). The deploy's registration script
@@ -1027,14 +1030,18 @@ if ($legacyLines.Count -eq 0) {
     $stale = @(Get-LegacyEntries $ServicesManagerPath)
     if ($stale.Count -eq 0) {
         if (Test-CallLoggerRunning) {
-            # Only a new-worker entry the Control Program reports Running proves the holder is the
-            # new worker. An INF line alone, or a Stopped entry, does not: after a partial deployment
-            # legacy can still hold the mutex while the replacement exits at start-up.
+            # The cutover is only taken as complete when the new worker is in place in full: an
+            # active StartCallLogger.bat line in [System Services], so the Control Program can start
+            # it after a restart, and that entry reported Running. Running alone comes from the
+            # window title, which legacy shares, and the mutex is held by whichever CallLogger runs,
+            # so without the line neither proves the holder is the new worker: after a partial
+            # deployment, or a legacy started by hand, legacy can hold the mutex instead. Who holds
+            # it is then for the operator to check by process path.
             $runningNew = @($newEntries | Where-Object { [string]::Equals($_.Status, 'Running', [StringComparison]::OrdinalIgnoreCase) })
-            if ($runningNew.Count -eq 0) {
-                throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no legacy CallLogger and no Running $newExecutable entry ($($newLines.Count) INF line(s), $($newEntries.Count) entry/entries, none Running): a legacy CallLogger is running outside the Control Program, or the holder cannot be told apart. Check with Get-Process CallLogger | Select-Object Path: stop a legacy one (under the Synthesys server folder) by hand, or start the new worker through the Control Program, then run this runbook again. Nothing was changed."
+            if ($newLines.Count -eq 0 -or $runningNew.Count -eq 0) {
+                throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no legacy CallLogger and the new worker is not in place in full ($($newLines.Count) active $newExecutable line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries, $($runningNew.Count) Running): a legacy CallLogger is running outside the Control Program, or the holder cannot be told apart. Check with Get-Process CallLogger | Select-Object Path: stop a legacy one (under the Synthesys server folder) by hand, or deploy or start the new worker through the Control Program, then run this runbook again. Nothing was changed."
             }
-            Write-Host 'The new worker is Running and holds the mutex: the cutover is complete. Nothing to do.'
+            Write-Host "The new worker's $newExecutable line is active, its entry is Running and it holds the mutex: the cutover is complete. Nothing to do."
             return
         }
         Write-Host 'The Control Program does not list it either, and no CallLogger is running. Nothing to do.'
