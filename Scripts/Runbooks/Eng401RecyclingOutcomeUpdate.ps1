@@ -51,7 +51,7 @@ function Restart-RecyclingService {
     $serviceIds = @(foreach ($entry in $entries) {
         if ($entry.Value -is [string]) {
             $fields = $entry.Value.Split(',')
-            if ($fields.Count -eq 5 -and $fields[0] -eq $name) { $entry.Name }
+            if ($fields.Count -ge 5 -and $fields[0].Trim() -eq $name) { $entry.Name }
         }
     })
     if ($serviceIds.Count -ne 1) {
@@ -66,7 +66,7 @@ function Restart-RecyclingService {
         $requested = $false
         while ($true) {
             $record = Get-ItemPropertyValue -LiteralPath $servicesKey -Name $serviceId
-            $status = $record.Split(',')[-1]
+            $status = $record.Split(',')[-1].Trim()
             if ($status -eq $desired) {
                 Write-Host "$name is $desired."
                 break

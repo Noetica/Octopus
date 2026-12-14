@@ -53,7 +53,7 @@ function Invoke-Runbook([string]$Mode) {
         $service = @{ Status = 'Running' }
         function Get-ItemProperty($LiteralPath) {
             switch (Split-Path -Leaf $LiteralPath) {
-                'ServicesManager' { return [pscustomobject]@{ id1 = 'NewRecyclingService,x,x,x,Running'; id2 = 'NewRecyclingServiceBackup,x,x,x,Running' } }
+                'ServicesManager' { return [pscustomobject]@{ id1 = 'NewRecyclingService,Recycling, tenant worker,x,x,Running'; id2 = 'NewRecyclingServiceBackup,x,x,x,Running' } }
                 'ControlPanel' { return [pscustomobject]@{} }
                 default { throw "Unexpected registry path $LiteralPath" }
             }
