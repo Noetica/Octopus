@@ -19,6 +19,9 @@ Cutover:
    An editor or save that read a ruleset before Apply can write it back without the outcome.
 2. Run Apply. After the database update, Apply stops and starts NewRecyclingService on
    the local VM. An Apply with no pending changes also restarts it, so a restart can be retried.
+   The operator running Apply checks the service in Synthesys Services Manager. If the
+   automatic restart fails, monitor any pending request and let Starting or Stopping finish.
+   If the service settles at Stopped, start it manually. Confirm Running before resuming campaigns.
 3. While editing is paused, run Preview. If it lists a ruleset or needs a catalogue row,
    run Apply and repeat Preview before continuing. Resolve any cutover warnings.
 4. Reload the migrated rulesets on any other receiving Recycling instances. Verify the
@@ -504,11 +507,19 @@ finally {
 }
 
 if ($Mode -eq 'Apply') {
-    $servicesKey = Open-RecyclingRegistryKey -KeyName ServicesManager
     try {
-        $controlKey = Open-RecyclingRegistryKey -KeyName ControlPanel -Writable
-        try { Invoke-RecyclingRestart $servicesKey $controlKey }
-        finally { $controlKey.Dispose() }
+        $servicesKey = Open-RecyclingRegistryKey -KeyName ServicesManager
+        try {
+            $controlKey = Open-RecyclingRegistryKey -KeyName ControlPanel -Writable
+            try { Invoke-RecyclingRestart $servicesKey $controlKey }
+            finally { $controlKey.Dispose() }
+        }
+        finally { $servicesKey.Dispose() }
     }
-    finally { $servicesKey.Dispose() }
+    catch {
+        Write-Warning ('The database step completed. Check NewRecyclingService in Synthesys Services Manager on this VM. ' +
+            'Wait for any pending request and any Starting or Stopping transition to finish. ' +
+            'If Stopped, start it manually. Confirm Running before resuming campaigns.')
+        throw
+    }
 }

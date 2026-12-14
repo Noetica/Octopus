@@ -64,6 +64,11 @@ function Invoke-Runbook([string]$Mode, [string]$Scenario = 'Normal') {
                 Write-Host "Test service request $request"
                 switch ($request) {
                     'Stop:id1' {
+                        if ($Scenario -eq 'SlowStop') {
+                            $fixtureServices.SetValue('id1', ($recordPrefix + 'Stopping'))
+                            Microsoft.PowerShell.Utility\Start-Sleep -Seconds 31
+                            return
+                        }
                         $fixtureServices.SetValue('id1', ($recordPrefix + 'Stopped'))
                         $manager.StoppedAt = $manager.Tick
                     }
@@ -92,6 +97,10 @@ function Invoke-Runbook([string]$Mode, [string]$Scenario = 'Normal') {
             $fixtureServices.SetValue('id2', 'NewRecyclingServiceBackup,x,x,x,Running')
             $fixturePanel.SetValue('TOD', 0)
             & $RunbookPath -Mode $TestMode -ConnectionString $TestConnection *>&1 | ForEach-Object { "$_" }
+        }
+        catch {
+            Write-Output $_.Exception.Message
+            exit 1
         }
         finally {
             if ($fixtureServices) { $fixtureServices.Dispose() }
@@ -269,6 +278,12 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
         $queued.ExitCode -eq 0 -and $queued.Text -like '*Test service request Start:id1*NewRecyclingService is Running.*' -and
         $queued.Text -notlike '*Requested Start for NewRecyclingService*' -and
         [regex]::Matches($queued.Text, 'Test service request Start:id1').Count -eq 1)
+    $slowStop = Invoke-Runbook Apply SlowStop
+    Assert-True 'A slow shutdown fails Apply and hands the restart to the operator' (
+        $slowStop.ExitCode -ne 0 -and $slowStop.Text -like '*Test service request Stop:id1*' -and
+        $slowStop.Text -like "*Timed out waiting for 'NewRecyclingService' to reach 'Stopped'*" -and
+        $slowStop.Text -like '*If Stopped, start it manually. Confirm Running*' -and
+        $slowStop.Text -notlike '*Requested Start for NewRecyclingService*')
     Assert-True 'Rerun adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview after migration lists no rulesets and reports no changes' (
