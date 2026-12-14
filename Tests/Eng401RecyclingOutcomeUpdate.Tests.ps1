@@ -47,7 +47,32 @@ function Invoke-Sql([string]$Sql, [string]$Database = $db) {
 
 function Invoke-Runbook([string]$Mode) {
     # Runs the runbook in its own Windows PowerShell 5.1 process; returns its output and exit code.
-    $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runbook -Mode $Mode -ConnectionString $cs 2>&1
+    $output = & powershell.exe -NoProfile -Command {
+        param($RunbookPath, $TestMode, $TestConnection)
+        $ErrorActionPreference = 'Stop'
+        $service = @{ Status = 'Running' }
+        function Get-ItemProperty($LiteralPath) {
+            switch (Split-Path -Leaf $LiteralPath) {
+                'ServicesManager' { return [pscustomobject]@{ id1 = 'NewRecyclingService,x,x,x,Running'; id2 = 'NewRecyclingServiceBackup,x,x,x,Running' } }
+                'ControlPanel' { return [pscustomobject]@{} }
+                default { throw "Unexpected registry path $LiteralPath" }
+            }
+        }
+        function Get-ItemPropertyValue($LiteralPath, $Name) {
+            if ($Name -ne 'id1') { throw "Unexpected service ID $Name" }
+            return "NewRecyclingService,x,x,x,$($service.Status)"
+        }
+        function New-ItemProperty($LiteralPath, $Name, $PropertyType, $Value) {
+            switch ($Value) {
+                'Stop:id1' { $service.Status = 'Stopped' }
+                'Start:id1' { $service.Status = 'Running' }
+                default { throw "Unexpected service request $Value" }
+            }
+            Write-Host "Test service request $Value"
+        }
+        function Start-Sleep($Seconds) {}
+        & $RunbookPath -Mode $TestMode -ConnectionString $TestConnection *>&1 | ForEach-Object { "$_" }
+    } -Args $runbook, $Mode, $cs 2>&1
     [pscustomobject]@{ Text = ($output | ForEach-Object { "$_" }) -join "`n"; ExitCode = $LASTEXITCODE }
 }
 
@@ -155,6 +180,7 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
     $historyBefore = (Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview exits successfully' ($preview.ExitCode -eq 0)
+    Assert-True 'Preview leaves Recycling running' ($preview.Text -notlike '*Test service request*')
     Assert-True 'Preview warns about invalid saved XML on ruleset 7' ($preview.Text -like '*Skipping ruleset 7*')
     Assert-True 'Preview warns about the missing assigned ruleset 99' ($preview.Text -like '*Assigned ruleset 99 is missing*')
     Assert-True 'Preview adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
@@ -163,6 +189,8 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
     Write-Host '== Apply'
     $apply = Invoke-Runbook Apply
     Assert-True 'Apply exits successfully' ($apply.ExitCode -eq 0)
+    Assert-True 'Apply stops then starts Recycling after writing' (
+        $apply.Text -like '*Catalogue rows inserted:*Test service request Stop:id1*Test service request Start:id1*NewRecyclingService is Running.*')
     # The assignment scan runs only in the first, untransacted pass, so the warning appears once.
     Assert-True 'Apply warns once about the missing assigned ruleset 99' (
         [regex]::Matches($apply.Text, 'Assigned ruleset 99 is missing').Count -eq 1)
@@ -206,7 +234,9 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
 
     Write-Host '== Rerun'
     $historyBefore = (Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N
-    Assert-True 'Rerun reports no changes' ((Invoke-Runbook Apply).Text -like $noChanges)
+    $rerun = Invoke-Runbook Apply
+    Assert-True 'Rerun reports no changes' ($rerun.Text -like $noChanges)
+    Assert-True 'Rerun retries the restart' ($rerun.Text -like '*Test service request Stop:id1*Test service request Start:id1*')
     Assert-True 'Rerun adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview after migration lists no rulesets and reports no changes' (

@@ -17,12 +17,12 @@ reported and no row is added, since Campaign Manager shows and saves the stored 
 Cutover:
 1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
    An editor or save that read a ruleset before Apply can write it back without the outcome.
-2. Run Apply.
+2. Run Apply. After the database update, Apply stops and starts NewRecyclingService on
+   the local VM. An Apply with no pending changes also restarts it, so a restart can be retried.
 3. While editing is paused, run Preview. If it lists a ruleset or needs a catalogue row,
    run Apply and repeat Preview before continuing. Resolve any cutover warnings.
-4. Reload the migrated rulesets on each receiving Recycling instance, for example by
-   restarting Recycling. Verify the ruleset IDs in its load log before resuming the
-   affected campaigns.
+4. Reload the migrated rulesets on any other receiving Recycling instances. Verify the
+   ruleset IDs in each instance's load log before resuming the affected campaigns.
 5. Have users reopen Campaign Manager before editing rulesets again.
 
 .EXAMPLE
@@ -42,6 +42,51 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Xml.Linq
+
+function Restart-RecyclingService {
+    $name = 'NewRecyclingService'
+    $servicesKey = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ServicesManager'
+    $controlKey = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ControlPanel'
+    $entries = (Get-ItemProperty -LiteralPath $servicesKey).PSObject.Properties
+    $serviceIds = @(foreach ($entry in $entries) {
+        if ($entry.Value -is [string]) {
+            $fields = $entry.Value.Split(',')
+            if ($fields.Count -eq 5 -and $fields[0] -eq $name) { $entry.Name }
+        }
+    })
+    if ($serviceIds.Count -ne 1) {
+        throw "Expected one local Synthesys service named '$name'. Found $($serviceIds.Count)."
+    }
+
+    $serviceId = $serviceIds[0]
+    foreach ($operation in 'Stop', 'Start') {
+        $desired = if ($operation -eq 'Stop') { 'Stopped' } else { 'Running' }
+        $transition = if ($operation -eq 'Stop') { 'Stopping' } else { 'Starting' }
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        $requested = $false
+        while ($true) {
+            $record = Get-ItemPropertyValue -LiteralPath $servicesKey -Name $serviceId
+            $status = $record.Split(',')[-1]
+            if ($status -eq $desired) {
+                Write-Host "$name is $desired."
+                break
+            }
+            if ($timer.Elapsed.TotalSeconds -ge 30) {
+                throw "Timed out waiting for '$name' to reach '$desired'. Last status was '$status'."
+            }
+            if (!$requested -and $status -ne $transition) {
+                $panel = Get-ItemProperty -LiteralPath $controlKey
+                if ($null -eq $panel.PSObject.Properties['Request']) {
+                    $request = '{0}:{1}' -f $operation, $serviceId
+                    New-ItemProperty -LiteralPath $controlKey -Name Request -PropertyType String -Value $request | Out-Null
+                    Write-Host "Requested $operation for $name."
+                    $requested = $true
+                }
+            }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
 
 function Invoke-TenantSql($Connection, $Transaction, [string]$Sql, [hashtable]$Parameters = @{}) {
     $command = $Connection.CreateCommand()
@@ -394,20 +439,19 @@ try {
     }
     if ($editsToWrite.Count -eq 0 -and !$plan.NeedsCatalogueRow) {
         Write-Host 'No recycling ruleset or catalogue changes are needed.'
-        return
     }
-
-    if ($Mode -eq 'Apply') {
+    elseif ($Mode -eq 'Apply') {
         # Re-read rulesets, drafts and the catalogue under serializable isolation so they stay stable through commit.
         $transaction = $connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
         try {
             $plan = Get-OutcomeUpdatePlan $connection $transaction $outcome
             if ((Get-EditsToWrite $plan).Count -eq 0 -and !$plan.NeedsCatalogueRow) {
                 Write-Host 'No recycling ruleset or catalogue changes are needed.'
-                return
             }
-            $backups = Backup-RecyclingTables $connection $transaction
-            $applied = Apply-OutcomeUpdate $connection $transaction $plan $outcome
+            else {
+                $backups = Backup-RecyclingTables $connection $transaction
+                $applied = Apply-OutcomeUpdate $connection $transaction $plan $outcome
+            }
             $transaction.Commit()
         }
         finally {
@@ -420,9 +464,15 @@ try {
         foreach ($ruleset in $applied.Rulesets) {
             Write-Host ('Updated ruleset: ' + ($ruleset | ConvertTo-Json -Compress))
         }
-        Write-Host "Catalogue rows inserted: $($applied.CatalogueRowsInserted)"
+        if ($null -ne $applied) {
+            Write-Host "Catalogue rows inserted: $($applied.CatalogueRowsInserted)"
+        }
     }
 }
 finally {
     $connection.Dispose()
+}
+
+if ($Mode -eq 'Apply') {
+    Restart-RecyclingService
 }
