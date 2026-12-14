@@ -43,15 +43,30 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Xml.Linq
 
-function Restart-RecyclingService {
+function Open-RecyclingRegistryKey {
+    [CmdletBinding()]
+    param(
+        [string]$KeyName,
+        [switch]$Writable,
+        [Microsoft.Win32.RegistryHive]$Hive = 'LocalMachine',
+        [string]$ParentPath = 'SOFTWARE\Noetica\Synthesys\Services'
+    )
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey("$ParentPath\$KeyName", $Writable.IsPresent)
+        if ($null -eq $key) { throw "Missing Synthesys registry key '$ParentPath\$KeyName'." }
+        return $key
+    }
+    finally { $base.Dispose() }
+}
+
+function Invoke-RecyclingRestart($servicesKey, $controlKey) {
     $name = 'NewRecyclingService'
-    $servicesKey = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ServicesManager'
-    $controlKey = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ControlPanel'
-    $entries = (Get-ItemProperty -LiteralPath $servicesKey).PSObject.Properties
-    $serviceIds = @(foreach ($entry in $entries) {
-        if ($entry.Value -is [string]) {
-            $fields = $entry.Value.Split(',')
-            if ($fields.Count -ge 5 -and $fields[0].Trim() -eq $name) { $entry.Name }
+    $serviceIds = @(foreach ($id in $servicesKey.GetValueNames()) {
+        $record = $servicesKey.GetValue($id)
+        if ($record -is [string]) {
+            $fields = $record.Split(',')
+            if ($fields.Count -ge 5 -and $fields[0].Trim() -eq $name) { $id }
         }
     })
     if ($serviceIds.Count -ne 1) {
@@ -64,26 +79,40 @@ function Restart-RecyclingService {
         $transition = if ($operation -eq 'Stop') { 'Stopping' } else { 'Starting' }
         $timer = [System.Diagnostics.Stopwatch]::StartNew()
         $requested = $false
+        $idleHeartbeat = $null
         while ($true) {
-            $record = Get-ItemPropertyValue -LiteralPath $servicesKey -Name $serviceId
+            if ($timer.Elapsed.TotalSeconds -ge 30) {
+                throw "Timed out waiting for '$name' to reach '$desired'. Check its status and the Control Program heartbeat."
+            }
+            Start-Sleep -Milliseconds 250
+            # Request is cleared before the manager acts. A new TOD after an empty slot
+            # means a processing cycle has finished and the service status can be read.
+            if ($null -ne $controlKey.GetValue('Request')) {
+                $idleHeartbeat = $null
+                continue
+            }
+            $heartbeat = $controlKey.GetValue('TOD')
+            if ($null -eq $heartbeat) { throw "Missing Control Program heartbeat (TOD) while waiting for $name to reach $desired." }
+            if ($null -eq $idleHeartbeat) { $idleHeartbeat = $heartbeat }
+            if ($heartbeat -eq $idleHeartbeat) { continue }
+
+            $record = $servicesKey.GetValue($serviceId)
             $status = $record.Split(',')[-1].Trim()
+            if ($null -ne $controlKey.GetValue('Request')) {
+                $idleHeartbeat = $null
+                continue
+            }
             if ($status -eq $desired) {
                 Write-Host "$name is $desired."
                 break
             }
-            if ($timer.Elapsed.TotalSeconds -ge 30) {
-                throw "Timed out waiting for '$name' to reach '$desired'. Last status was '$status'."
-            }
             if (!$requested -and $status -ne $transition) {
-                $panel = Get-ItemProperty -LiteralPath $controlKey
-                if ($null -eq $panel.PSObject.Properties['Request']) {
-                    $request = '{0}:{1}' -f $operation, $serviceId
-                    New-ItemProperty -LiteralPath $controlKey -Name Request -PropertyType String -Value $request | Out-Null
-                    Write-Host "Requested $operation for $name."
-                    $requested = $true
-                }
+                $request = '{0}:{1}' -f $operation, $serviceId
+                $controlKey.SetValue('Request', $request, [Microsoft.Win32.RegistryValueKind]::String)
+                Write-Host "Requested $operation for $name."
+                $requested = $true
             }
-            Start-Sleep -Seconds 1
+            $idleHeartbeat = $null
         }
     }
 }
@@ -474,5 +503,11 @@ finally {
 }
 
 if ($Mode -eq 'Apply') {
-    Restart-RecyclingService
+    $servicesKey = Open-RecyclingRegistryKey -KeyName ServicesManager
+    try {
+        $controlKey = Open-RecyclingRegistryKey -KeyName ControlPanel -Writable
+        try { Invoke-RecyclingRestart $servicesKey $controlKey }
+        finally { $controlKey.Dispose() }
+    }
+    finally { $servicesKey.Dispose() }
 }

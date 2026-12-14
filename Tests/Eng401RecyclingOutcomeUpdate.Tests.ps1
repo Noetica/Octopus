@@ -45,34 +45,61 @@ function Invoke-Sql([string]$Sql, [string]$Database = $db) {
     }
 }
 
-function Invoke-Runbook([string]$Mode) {
+function Invoke-Runbook([string]$Mode, [string]$Scenario = 'Normal') {
     # Runs the runbook in its own Windows PowerShell 5.1 process; returns its output and exit code.
     $output = & powershell.exe -NoProfile -Command {
-        param($RunbookPath, $TestMode, $TestConnection)
+        param($RunbookPath, $TestMode, $TestConnection, $Scenario)
         $ErrorActionPreference = 'Stop'
-        $service = @{ Status = 'Running' }
-        function Get-ItemProperty($LiteralPath) {
-            switch (Split-Path -Leaf $LiteralPath) {
-                'ServicesManager' { return [pscustomobject]@{ id1 = 'NewRecyclingService,Recycling, tenant worker,x,x,Running'; id2 = 'NewRecyclingServiceBackup,x,x,x,Running' } }
-                'ControlPanel' { return [pscustomobject]@{} }
-                default { throw "Unexpected registry path $LiteralPath" }
+        $fixturePath = 'Software\Eng401Test_' + [guid]::NewGuid().ToString('N')
+        $userHive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
+        $PSDefaultParameterValues['Open-RecyclingRegistryKey:Hive'] = 'CurrentUser'
+        $PSDefaultParameterValues['Open-RecyclingRegistryKey:ParentPath'] = $fixturePath
+        $manager = @{ Tick = 0; StoppedAt = 0 }
+        $recordPrefix = 'NewRecyclingService,Recycling, tenant worker,x,x,'
+        function Start-Sleep($Milliseconds) {
+            $manager.Tick++
+            $request = $fixturePanel.GetValue('Request')
+            if ($null -ne $request) {
+                $fixturePanel.DeleteValue('Request')
+                Write-Host "Test service request $request"
+                switch ($request) {
+                    'Stop:id1' {
+                        $fixtureServices.SetValue('id1', ($recordPrefix + 'Stopped'))
+                        $manager.StoppedAt = $manager.Tick
+                    }
+                    'Start:id1' {
+                        if ($Scenario -eq 'Normal') { $fixtureServices.SetValue('id1', ($recordPrefix + 'Running')) }
+                    }
+                    default { throw "Unexpected service request $request" }
+                }
             }
-        }
-        function Get-ItemPropertyValue($LiteralPath, $Name) {
-            if ($Name -ne 'id1') { throw "Unexpected service ID $Name" }
-            return "NewRecyclingService,x,x,x,$($service.Status)"
-        }
-        function New-ItemProperty($LiteralPath, $Name, $PropertyType, $Value) {
-            switch ($Value) {
-                'Stop:id1' { $service.Status = 'Stopped' }
-                'Start:id1' { $service.Status = 'Running' }
-                default { throw "Unexpected service request $Value" }
+            if ($Scenario -eq 'QueuedStart' -and $manager.StoppedAt) {
+                switch ($manager.Tick - $manager.StoppedAt) {
+                    2 { $fixturePanel.SetValue('Request', 'Start:id1') }
+                    # The manager takes the queued Start, then publishes status and TOD later.
+                    3 { return }
+                    4 { return }
+                    5 { $fixtureServices.SetValue('id1', ($recordPrefix + 'Starting')) }
+                    7 { $fixtureServices.SetValue('id1', ($recordPrefix + 'Running')) }
+                }
             }
-            Write-Host "Test service request $Value"
+            $fixturePanel.SetValue('TOD', $manager.Tick)
         }
-        function Start-Sleep($Seconds) {}
-        & $RunbookPath -Mode $TestMode -ConnectionString $TestConnection *>&1 | ForEach-Object { "$_" }
-    } -Args $runbook, $Mode, $cs 2>&1
+        try {
+            $fixtureServices = $userHive.CreateSubKey("$fixturePath\ServicesManager")
+            $fixturePanel = $userHive.CreateSubKey("$fixturePath\ControlPanel")
+            $fixtureServices.SetValue('id1', ($recordPrefix + 'Running'))
+            $fixtureServices.SetValue('id2', 'NewRecyclingServiceBackup,x,x,x,Running')
+            $fixturePanel.SetValue('TOD', 0)
+            & $RunbookPath -Mode $TestMode -ConnectionString $TestConnection *>&1 | ForEach-Object { "$_" }
+        }
+        finally {
+            if ($fixtureServices) { $fixtureServices.Dispose() }
+            if ($fixturePanel) { $fixturePanel.Dispose() }
+            $userHive.DeleteSubKeyTree($fixturePath, $false)
+            $userHive.Dispose()
+        }
+    } -Args $runbook, $Mode, $cs, $Scenario 2>&1
     [pscustomobject]@{ Text = ($output | ForEach-Object { "$_" }) -join "`n"; ExitCode = $LASTEXITCODE }
 }
 
@@ -237,6 +264,11 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
     $rerun = Invoke-Runbook Apply
     Assert-True 'Rerun reports no changes' ($rerun.Text -like $noChanges)
     Assert-True 'Rerun retries the restart' ($rerun.Text -like '*Test service request Stop:id1*Test service request Start:id1*')
+    $queued = Invoke-Runbook Apply QueuedStart
+    Assert-True 'An earlier queued Start reaches Running without a second Start' (
+        $queued.ExitCode -eq 0 -and $queued.Text -like '*Test service request Start:id1*NewRecyclingService is Running.*' -and
+        $queued.Text -notlike '*Requested Start for NewRecyclingService*' -and
+        [regex]::Matches($queued.Text, 'Test service request Start:id1').Count -eq 1)
     Assert-True 'Rerun adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview after migration lists no rulesets and reports no changes' (
