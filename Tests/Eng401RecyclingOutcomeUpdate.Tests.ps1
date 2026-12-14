@@ -45,9 +45,70 @@ function Invoke-Sql([string]$Sql, [string]$Database = $db) {
     }
 }
 
-function Invoke-Runbook([string]$Mode) {
+function Invoke-Runbook([string]$Mode, [string]$Scenario = 'Normal') {
     # Runs the runbook in its own Windows PowerShell 5.1 process; returns its output and exit code.
-    $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runbook -Mode $Mode -ConnectionString $cs 2>&1
+    $output = & powershell.exe -NoProfile -Command {
+        param($RunbookPath, $TestMode, $TestConnection, $Scenario)
+        $ErrorActionPreference = 'Stop'
+        $fixturePath = 'Software\Eng401Test_' + [guid]::NewGuid().ToString('N')
+        $userHive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
+        $PSDefaultParameterValues['Open-RecyclingRegistryKey:Hive'] = 'CurrentUser'
+        $PSDefaultParameterValues['Open-RecyclingRegistryKey:ParentPath'] = $fixturePath
+        $manager = @{ Tick = 0; StoppedAt = 0 }
+        $recordPrefix = 'NewRecyclingService,Recycling, tenant worker,x,x,'
+        function Start-Sleep($Milliseconds) {
+            $manager.Tick++
+            $request = $fixturePanel.GetValue('Request')
+            if ($null -ne $request) {
+                $fixturePanel.DeleteValue('Request')
+                Write-Host "Test service request $request"
+                switch ($request) {
+                    'Stop:id1' {
+                        if ($Scenario -eq 'SlowStop') {
+                            $fixtureServices.SetValue('id1', ($recordPrefix + 'Stopping'))
+                            Microsoft.PowerShell.Utility\Start-Sleep -Seconds 31
+                            return
+                        }
+                        $fixtureServices.SetValue('id1', ($recordPrefix + 'Stopped'))
+                        $manager.StoppedAt = $manager.Tick
+                    }
+                    'Start:id1' {
+                        if ($Scenario -eq 'Normal') { $fixtureServices.SetValue('id1', ($recordPrefix + 'Running')) }
+                    }
+                    default { throw "Unexpected service request $request" }
+                }
+            }
+            if ($Scenario -eq 'QueuedStart' -and $manager.StoppedAt) {
+                switch ($manager.Tick - $manager.StoppedAt) {
+                    2 { $fixturePanel.SetValue('Request', 'Start:id1') }
+                    # The manager takes the queued Start, then publishes status and TOD later.
+                    3 { return }
+                    4 { return }
+                    5 { $fixtureServices.SetValue('id1', ($recordPrefix + 'Starting')) }
+                    7 { $fixtureServices.SetValue('id1', ($recordPrefix + 'Running')) }
+                }
+            }
+            $fixturePanel.SetValue('TOD', $manager.Tick)
+        }
+        try {
+            $fixtureServices = $userHive.CreateSubKey("$fixturePath\ServicesManager")
+            $fixturePanel = $userHive.CreateSubKey("$fixturePath\ControlPanel")
+            $fixtureServices.SetValue('id1', ($recordPrefix + 'Running'))
+            $fixtureServices.SetValue('id2', 'NewRecyclingServiceBackup,x,x,x,Running')
+            $fixturePanel.SetValue('TOD', 0)
+            & $RunbookPath -Mode $TestMode -ConnectionString $TestConnection *>&1 | ForEach-Object { "$_" }
+        }
+        catch {
+            Write-Output $_.Exception.Message
+            exit 1
+        }
+        finally {
+            if ($fixtureServices) { $fixtureServices.Dispose() }
+            if ($fixturePanel) { $fixturePanel.Dispose() }
+            $userHive.DeleteSubKeyTree($fixturePath, $false)
+            $userHive.Dispose()
+        }
+    } -Args $runbook, $Mode, $cs, $Scenario 2>&1
     [pscustomobject]@{ Text = ($output | ForEach-Object { "$_" }) -join "`n"; ExitCode = $LASTEXITCODE }
 }
 
@@ -155,6 +216,7 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
     $historyBefore = (Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview exits successfully' ($preview.ExitCode -eq 0)
+    Assert-True 'Preview leaves Recycling running' ($preview.Text -notlike '*Test service request*')
     Assert-True 'Preview warns about invalid saved XML on ruleset 7' ($preview.Text -like '*Skipping ruleset 7*')
     Assert-True 'Preview warns about the missing assigned ruleset 99' ($preview.Text -like '*Assigned ruleset 99 is missing*')
     Assert-True 'Preview adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
@@ -163,6 +225,8 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
     Write-Host '== Apply'
     $apply = Invoke-Runbook Apply
     Assert-True 'Apply exits successfully' ($apply.ExitCode -eq 0)
+    Assert-True 'Apply stops then starts Recycling after writing' (
+        $apply.Text -like '*Catalogue rows inserted:*Test service request Stop:id1*Test service request Start:id1*NewRecyclingService is Running.*')
     # The assignment scan runs only in the first, untransacted pass, so the warning appears once.
     Assert-True 'Apply warns once about the missing assigned ruleset 99' (
         [regex]::Matches($apply.Text, 'Assigned ruleset 99 is missing').Count -eq 1)
@@ -206,7 +270,20 @@ INSERT dbo.Phoenix_OBCampaigns VALUES (2, N'<Additional><Attribute RulesetID="99
 
     Write-Host '== Rerun'
     $historyBefore = (Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N
-    Assert-True 'Rerun reports no changes' ((Invoke-Runbook Apply).Text -like $noChanges)
+    $rerun = Invoke-Runbook Apply
+    Assert-True 'Rerun reports no changes' ($rerun.Text -like $noChanges)
+    Assert-True 'Rerun retries the restart' ($rerun.Text -like '*Test service request Stop:id1*Test service request Start:id1*')
+    $queued = Invoke-Runbook Apply QueuedStart
+    Assert-True 'An earlier queued Start reaches Running without a second Start' (
+        $queued.ExitCode -eq 0 -and $queued.Text -like '*Test service request Start:id1*NewRecyclingService is Running.*' -and
+        $queued.Text -notlike '*Requested Start for NewRecyclingService*' -and
+        [regex]::Matches($queued.Text, 'Test service request Start:id1').Count -eq 1)
+    $slowStop = Invoke-Runbook Apply SlowStop
+    Assert-True 'A slow shutdown fails Apply and hands the restart to the operator' (
+        $slowStop.ExitCode -ne 0 -and $slowStop.Text -like '*Test service request Stop:id1*' -and
+        $slowStop.Text -like "*Timed out waiting for 'NewRecyclingService' to reach 'Stopped'*" -and
+        $slowStop.Text -like '*If Stopped, start it manually. Confirm Running*' -and
+        $slowStop.Text -notlike '*Requested Start for NewRecyclingService*')
     Assert-True 'Rerun adds no history rows' ((Invoke-Sql 'SELECT COUNT(*) AS N FROM dbo.Phoenix_RuleSet_History').Rows[0].N -eq $historyBefore)
     $preview = Invoke-Runbook Preview
     Assert-True 'Preview after migration lists no rulesets and reports no changes' (

@@ -17,13 +17,22 @@ reported and no row is added, since Campaign Manager shows and saves the stored 
 Cutover:
 1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
    An editor or save that read a ruleset before Apply can write it back without the outcome.
-2. Run Apply.
+2. Run Apply on its own. The Control Program has one shared request slot for all services
+   on the VM. Let any earlier service command finish before starting Apply. Until Apply
+   exits, operators leave the Core Services Control Panel idle and other runbooks and
+   deployments that issue service commands wait. Use this same sequence for each retry.
+   After the database update, Apply stops and starts the local NewRecyclingService.
+   An Apply with no pending changes also restarts it, so a restart can be retried.
+   The operator running Apply checks the service in Synthesys Services Manager. If the
+   automatic restart fails, monitor any pending request and let Starting or Stopping finish.
+   If the service settles at Stopped, start it manually. Confirm Running before resuming campaigns.
 3. While editing is paused, run Preview. If it lists a ruleset or needs a catalogue row,
    run Apply and repeat Preview before continuing. Resolve any cutover warnings.
-4. Reload the migrated rulesets on each receiving Recycling instance, for example by
-   restarting Recycling. Verify the ruleset IDs in its load log before resuming the
-   affected campaigns.
-5. Have users reopen Campaign Manager before editing rulesets again.
+4. Once the runbook and any manual recovery are complete, deploy the new projects.
+   Their deployments perform their own service stops and starts.
+5. Reload the migrated rulesets on any other receiving Recycling instances. Verify the
+   ruleset IDs in each instance's load log before resuming the affected campaigns.
+6. Have users reopen Campaign Manager before editing rulesets again.
 
 .EXAMPLE
 .\Eng401RecyclingOutcomeUpdate.ps1
@@ -42,6 +51,81 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Xml.Linq
+
+function Open-RecyclingRegistryKey {
+    [CmdletBinding()]
+    param(
+        [string]$KeyName,
+        [switch]$Writable,
+        [Microsoft.Win32.RegistryHive]$Hive = 'LocalMachine',
+        [string]$ParentPath = 'SOFTWARE\Noetica\Synthesys\Services'
+    )
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey("$ParentPath\$KeyName", $Writable.IsPresent)
+        if ($null -eq $key) { throw "Missing Synthesys registry key '$ParentPath\$KeyName'." }
+        return $key
+    }
+    finally { $base.Dispose() }
+}
+
+function Invoke-RecyclingRestart($servicesKey, $controlKey) {
+    $name = 'NewRecyclingService'
+    $serviceIds = @(foreach ($id in $servicesKey.GetValueNames()) {
+        $record = $servicesKey.GetValue($id)
+        if ($record -is [string]) {
+            $fields = $record.Split(',')
+            if ($fields.Count -ge 5 -and $fields[0].Trim() -eq $name) { $id }
+        }
+    })
+    if ($serviceIds.Count -ne 1) {
+        throw "Expected one local Synthesys service named '$name'. Found $($serviceIds.Count)."
+    }
+
+    $serviceId = $serviceIds[0]
+    foreach ($operation in 'Stop', 'Start') {
+        $desired = if ($operation -eq 'Stop') { 'Stopped' } else { 'Running' }
+        $transition = if ($operation -eq 'Stop') { 'Stopping' } else { 'Starting' }
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        $requested = $false
+        $idleHeartbeat = $null
+        while ($true) {
+            if ($timer.Elapsed.TotalSeconds -ge 30) {
+                throw "Timed out waiting for '$name' to reach '$desired'. Check its status and the Control Program heartbeat."
+            }
+            Start-Sleep -Milliseconds 250
+            # Request is cleared before the manager acts. A new TOD after an empty slot
+            # means a processing cycle has finished and the service status can be read.
+            if ($null -ne $controlKey.GetValue('Request')) {
+                $idleHeartbeat = $null
+                continue
+            }
+            $heartbeat = $controlKey.GetValue('TOD')
+            if ($null -eq $heartbeat) { throw "Missing Control Program heartbeat (TOD) while waiting for $name to reach $desired." }
+            if ($null -eq $idleHeartbeat) { $idleHeartbeat = $heartbeat }
+            if ($heartbeat -eq $idleHeartbeat) { continue }
+
+            $record = $servicesKey.GetValue($serviceId)
+            $status = $record.Split(',')[-1].Trim()
+            if ($null -ne $controlKey.GetValue('Request')) {
+                $idleHeartbeat = $null
+                continue
+            }
+            if ($status -eq $desired) {
+                Write-Host "$name is $desired."
+                break
+            }
+            if (!$requested -and $status -ne $transition) {
+                $request = '{0}:{1}' -f $operation, $serviceId
+                $controlKey.SetValue('Request', $request, [Microsoft.Win32.RegistryValueKind]::String)
+                $timer.Restart()
+                Write-Host "Requested $operation for $name."
+                $requested = $true
+            }
+            $idleHeartbeat = $null
+        }
+    }
+}
 
 function Invoke-TenantSql($Connection, $Transaction, [string]$Sql, [hashtable]$Parameters = @{}) {
     $command = $Connection.CreateCommand()
@@ -394,20 +478,19 @@ try {
     }
     if ($editsToWrite.Count -eq 0 -and !$plan.NeedsCatalogueRow) {
         Write-Host 'No recycling ruleset or catalogue changes are needed.'
-        return
     }
-
-    if ($Mode -eq 'Apply') {
+    elseif ($Mode -eq 'Apply') {
         # Re-read rulesets, drafts and the catalogue under serializable isolation so they stay stable through commit.
         $transaction = $connection.BeginTransaction([System.Data.IsolationLevel]::Serializable)
         try {
             $plan = Get-OutcomeUpdatePlan $connection $transaction $outcome
             if ((Get-EditsToWrite $plan).Count -eq 0 -and !$plan.NeedsCatalogueRow) {
                 Write-Host 'No recycling ruleset or catalogue changes are needed.'
-                return
             }
-            $backups = Backup-RecyclingTables $connection $transaction
-            $applied = Apply-OutcomeUpdate $connection $transaction $plan $outcome
+            else {
+                $backups = Backup-RecyclingTables $connection $transaction
+                $applied = Apply-OutcomeUpdate $connection $transaction $plan $outcome
+            }
             $transaction.Commit()
         }
         finally {
@@ -420,9 +503,29 @@ try {
         foreach ($ruleset in $applied.Rulesets) {
             Write-Host ('Updated ruleset: ' + ($ruleset | ConvertTo-Json -Compress))
         }
-        Write-Host "Catalogue rows inserted: $($applied.CatalogueRowsInserted)"
+        if ($null -ne $applied) {
+            Write-Host "Catalogue rows inserted: $($applied.CatalogueRowsInserted)"
+        }
     }
 }
 finally {
     $connection.Dispose()
+}
+
+if ($Mode -eq 'Apply') {
+    try {
+        $servicesKey = Open-RecyclingRegistryKey -KeyName ServicesManager
+        try {
+            $controlKey = Open-RecyclingRegistryKey -KeyName ControlPanel -Writable
+            try { Invoke-RecyclingRestart $servicesKey $controlKey }
+            finally { $controlKey.Dispose() }
+        }
+        finally { $servicesKey.Dispose() }
+    }
+    catch {
+        Write-Warning ('The database step completed. Check NewRecyclingService in Synthesys Services Manager on this VM. ' +
+            'Wait for any pending request and any Starting or Stopping transition to finish. ' +
+            'If Stopped, start it manually. Confirm Running before resuming campaigns.')
+        throw
+    }
 }
