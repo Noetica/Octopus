@@ -61,6 +61,10 @@
         Either is refused with the server and section named.
       - The INF can be replaced: it is not read-only and has no other name (hard link). The INF
         writer refuses both, so they are checked before legacy is stopped rather than after.
+      - No third program is registered under the service name CallLogger, in the INF or in the
+        Control Program's list (an executable other than CallLogger.exe or StartCallLogger.bat).
+        The deploy's registration script refuses that name clash, so it is refused here first,
+        naming the registration to correct.
       Whatever the Control Program itself reads ([System] Server, [Servers], the server-specific
       sections) is read from the text before any Ctrl-Z byte, since its text-mode reader stops there.
       - The new worker's StartCallLogger.bat entry is not already active, in the INF or in the
@@ -505,6 +509,27 @@ function Get-ServiceLines($Lines, $Section, [string]$Executable) {
     return $found
 }
 
+function Get-ConflictingNameLines($Lines, $Section, [string]$Name, [string[]]$KnownExecutables) {
+    # Indices of the active [System Services] lines whose service name (the second field, as
+    # ParseServiceDescriptor reads it) is $Name but whose executable is none of $KnownExecutables:
+    # a third program registered under the CallLogger name.
+    $found = @()
+    for ($i = $Section.Start + 1; $i -le $Section.End; $i++) {
+        $text = $Lines[$i].Text
+        if (-not (Test-ActiveLine $text)) { continue }
+        $fields = $text.Trim($trimChars).Split(',')
+        if ($fields.Count -lt 2) { continue }
+        if (-not [string]::Equals($fields[1].Trim($trimChars), $Name, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $leaf = Get-LeafName $fields[0]
+        $known = $false
+        foreach ($executable in $KnownExecutables) {
+            if ([string]::Equals($leaf, $executable, [StringComparison]::OrdinalIgnoreCase)) { $known = $true }
+        }
+        if (-not $known) { $found += $i }
+    }
+    return $found
+}
+
 function Get-SectionValue($Lines, $Section, [string]$Key) {
     # The value of the first active Key= line in the section, trimmed; $null when there is none.
     $keyPattern = '^[ \t]*' + [regex]::Escape($Key) + '[ \t]*=(.*)$'
@@ -594,6 +619,19 @@ function Get-EntriesByExecutable([string]$Path, [string]$Executable) {
 
 function Get-LegacyEntries([string]$Path) {
     return Get-EntriesByExecutable $Path $legacyExecutable
+}
+
+function Get-ConflictingNameEntries([string]$Path, [string]$Name, [string[]]$KnownExecutables) {
+    # Control Program entries named $Name whose executable is none of $KnownExecutables.
+    return @(Get-ServiceEntries $Path | Where-Object {
+        $entry = $_
+        if (-not [string]::Equals($entry.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $leaf = Get-LeafName $entry.Executable
+        foreach ($executable in $KnownExecutables) {
+            if ([string]::Equals($leaf, $executable, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+        return $true
+    })
 }
 
 function Get-ControlProgramValue([string]$Path, [string]$Name) {
@@ -987,6 +1025,21 @@ $legacyLines = @(Get-ServiceLines $lines $services $legacyExecutable)
 $newExecutable = 'StartCallLogger.bat'
 $newLines = @(Get-ServiceLines $lines $services $newExecutable)
 $newEntries = @(Get-EntriesByExecutable $ServicesManagerPath $newExecutable)
+
+# A third program registered under the service name CallLogger (neither CallLogger.exe nor
+# StartCallLogger.bat) is a name clash the deploy's registration script refuses, so retiring legacy
+# beside it would leave the tenant with no logger, and on a retired tenant it means the cutover is
+# not what it looks like. Refused before anything is stopped, naming the registration to correct.
+$serviceName = 'CallLogger'
+$knownExecutables = @($legacyExecutable, $newExecutable)
+$conflictLines = @(Get-ConflictingNameLines $lines $services $serviceName $knownExecutables)
+$conflictEntries = @(Get-ConflictingNameEntries $ServicesManagerPath $serviceName $knownExecutables)
+if ($conflictLines.Count -gt 0 -or $conflictEntries.Count -gt 0) {
+    $what = @()
+    foreach ($i in $conflictLines) { $what += "line $($i + 1) of the INF: $($lines[$i].Text.Trim($trimChars))" }
+    foreach ($entry in $conflictEntries) { $what += "Control Program entry $($entry.Id): $($entry.Executable) ($($entry.Status))" }
+    throw "Another program is registered under the service name $serviceName in ${infFile}: $($what -join '; '). The deploy's registration script refuses a second service of that name, so the new worker could not be registered. Comment that line out or rename the service by hand, reload the services, then run this runbook again. Nothing was changed."
+}
 
 # The ';' this runbook adds makes the legacy line one byte longer. Past 1,023 bytes the Control
 # Program would read it as two lines and the deploy's registration script would refuse the file.

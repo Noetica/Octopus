@@ -298,6 +298,27 @@ $heldByTest.Dispose()
 Check 'Retired, one Running and one Stopped new entry: fails naming the counts' ($null -ne $r.Error -and "$($r.Error)" -like '*1 active StartCallLogger.bat line(s)*2 Control Program entry/entries, 1 Running*') "$($r.Error)"
 Check 'Retired, one Running and one Stopped new entry: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $cutOver) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
+
+# 2b. A third program registered under the service name CallLogger (neither executable): the deploy
+#     refuses that name clash, so the runbook refuses it first, before the stop on a live tenant and
+#     on a retried one, naming the registration.
+$otherNamedLine = 'Other.bat,CallLogger,Alternate,30'
+$otherNamedId = '6f1c2b3a-5555-4555-8555-000000000005'
+$otherNamedValue = 'CallLogger,Alternate,Other.bat,30,Running'
+$in = New-Inf $systemLines $callLoggerLines @($telephonyLine, $legacyLine, $otherNamedLine, $historyLine)
+$site = New-Site $in -Services @{ $legacyId = $legacyValue; $otherNamedId = $otherNamedValue; $otherId = $otherValue }
+$r = Invoke-Runbook $site
+Check 'Third CallLogger-named service, live tenant: refused naming it' ($null -ne $r.Error -and "$($r.Error)" -like '*Another program is registered under the service name CallLogger*Other.bat,CallLogger,Alternate,30*' -and "$($r.Error)" -like "*$otherNamedId*" -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Third CallLogger-named service, live tenant: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$in = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$legacyLine", $newLine, $otherNamedLine, $historyLine)
+$site = New-Site $in -Services @{ $newId = $newValue; $otherNamedId = $otherNamedValue; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Third CallLogger-named service, retired tenant: refused, not a completed cutover' ($null -ne $r.Error -and "$($r.Error)" -like '*Another program is registered under the service name CallLogger*') "$($r.Error)"
+Check 'Third CallLogger-named service, retired tenant: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
 $site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
