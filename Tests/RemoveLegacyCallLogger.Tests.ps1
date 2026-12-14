@@ -281,12 +281,22 @@ Remove-Site $site
 # second line), so not a completed cutover either.
 $twice = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$legacyLine", $newLine, $newLine, $historyLine)
 $secondNewId = '6f1c2b3a-4444-4444-8444-000000000004'
+$stoppedNewForMixed = $newValue.Substring(0, $newValue.LastIndexOf(',') + 1) + 'Stopped'
 $site = New-Site $twice -Services @{ $newId = $newValue; $secondNewId = $newValue; $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
 Check 'Retired, new worker registered twice: fails naming the duplicate' ($null -ne $r.Error -and "$($r.Error)" -like '*2 active StartCallLogger.bat line(s)*2 Running*' -and "$($r.Error)" -like '*remove a duplicate*') "$($r.Error)"
 Check 'Retired, new worker registered twice: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $twice) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+# One INF line but two Control Program entries, one Running and one Stopped: the service list is
+# ambiguous (the deploy refuses it too), so not complete either.
+$site = New-Site $cutOver -Services @{ $newId = $newValue; $secondNewId = $stoppedNewForMixed; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, one Running and one Stopped new entry: fails naming the counts' ($null -ne $r.Error -and "$($r.Error)" -like '*1 active StartCallLogger.bat line(s)*2 Control Program entry/entries, 1 Running*') "$($r.Error)"
+Check 'Retired, one Running and one Stopped new entry: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $cutOver) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 $site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
