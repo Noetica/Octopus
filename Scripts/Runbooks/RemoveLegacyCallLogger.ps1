@@ -50,11 +50,12 @@
         (add-api-to-synthesys-inf.ps1) finds the section by the same rule, so an indented or
         differently cased header is refused: the Control Program does not read it and the new
         worker could not be registered into it, which would leave the tenant with no logger.
-      - No server-specific [<server> System Services] section the Control Program loads holds an
-        active CallLogger line of either kind. It loads such a section for each [Servers] ServerN
-        that names this machine, compared without case, spelt as ServerN spells it, and no other,
-        so exactly those spellings are checked. This runbook edits only [System Services], so such
-        a line is refused with the section named.
+      - No server-specific [<server> System Services] section of any server in [Servers] holds an
+        active CallLogger line of either kind. Each server loads the section spelt as its ServerN
+        spells it, and no other, so exactly those spellings are checked. On this machine such a
+        line would start CallLogger again on the next reload; on another server it is a CallLogger
+        this runbook cannot stop, which would go on reading the same spool beside the new worker.
+        Either is refused with the server and section named.
       - The INF can be replaced: it is not read-only and has no other name (hard link). The INF
         writer refuses both, so they are checked before legacy is stopped rather than after.
       Whatever the Control Program itself reads ([System] Server, [Servers], the server-specific
@@ -992,12 +993,14 @@ foreach ($i in $legacyLines) {
     }
 }
 
-# The Control Program also loads [<server> System Services] for each [Servers] ServerN that names
-# this machine, compared without case, with the header spelt as ServerN spells it (ServiceManager.cpp,
-# LoadServiceList; NoServers is read as atoi reads it), and no other such section. This runbook edits
-# only [System Services], so a CallLogger line of either kind in a section it loads is refused by
-# name. Each is looked up by the Control Program's rule (LookupServiceSection), from the text before
-# any Ctrl-Z, so a section the Control Program does not read is not refused.
+# Each server in [Servers] (ServerN, NoServers read as atoi reads it) loads [<ServerN> System
+# Services] on itself, with the header spelt as ServerN spells it (ServiceManager.cpp,
+# LoadServiceList), and no other such section. This runbook edits only [System Services], so an
+# active CallLogger line of either kind in any of those sections is refused by name: on this machine
+# it would start CallLogger again on the next reload; on another server it is a CallLogger the
+# runbook cannot stop from here, which would go on reading the same spool beside the new worker.
+# Each is looked up by the Control Program's rule (LookupServiceSection), from the text before any
+# Ctrl-Z, so a section no Control Program reads is not refused.
 $serverSpellings = New-Object System.Collections.Generic.List[string]
 $serverCount = 0
 $noServers = Get-ControlProgramProp $cpLines 'Servers' 'NoServers'
@@ -1005,16 +1008,17 @@ if ($null -ne $noServers -and $noServers -match '^[ \t]*([+-]?\d+)') { $serverCo
 for ($n = 1; $n -le $serverCount; $n++) {
     $spelling = Get-ControlProgramProp $cpLines 'Servers' "Server$n"
     if ([string]::IsNullOrEmpty($spelling)) { continue }
-    if (-not [string]::Equals($spelling, $ServerName, [StringComparison]::OrdinalIgnoreCase)) { continue }
     if (-not $serverSpellings.Contains($spelling)) { $serverSpellings.Add($spelling) }
 }
 foreach ($spelling in $serverSpellings) {
     $serverSection = Find-ServicesSection $cpLines "$spelling $servicesSection"
     if ($null -eq $serverSection) { continue }
     foreach ($executable in @($legacyExecutable, $newExecutable)) {
-        if (@(Get-ServiceLines $cpLines $serverSection $executable).Count -gt 0) {
+        if (@(Get-ServiceLines $cpLines $serverSection $executable).Count -eq 0) { continue }
+        if ([string]::Equals($spelling, $ServerName, [StringComparison]::OrdinalIgnoreCase)) {
             throw "[$spelling $servicesSection] in $infFile has an active $executable line. This runbook edits only [$servicesSection], and a server-specific entry would start CallLogger again on the next reload. Comment that line out or move it to [$servicesSection] by hand, reload the services, then run this runbook again. Nothing was changed."
         }
+        throw "[$spelling $servicesSection] in $infFile has an active $executable line: the Control Program on $spelling runs a CallLogger of its own, which this runbook cannot stop from here and which would go on reading the same spool beside the new worker. Comment that line out and reload the services on $spelling by hand, then run this runbook again. Nothing was changed."
     }
 }
 

@@ -381,23 +381,25 @@ $r = Invoke-Runbook $site
 Assert-Bytes 'Commented new line (after rollback): legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
-# 6b. A server-specific [<server> System Services] section the Control Program loads (a [Servers]
-#     ServerN names this machine) with a CallLogger line is refused; another server's section is
-#     not this machine's and is ignored. A section the Control Program does not read is ignored too:
-#     an indented one, or one for this machine with no ServerN naming it (LoadServiceList opens
-#     only the ServerN spellings).
+# 6b. A server-specific [<server> System Services] section a Control Program loads (a [Servers]
+#     ServerN spells it) with a CallLogger line is refused: this machine's section, or another
+#     listed server's, whose CallLogger the runbook cannot stop from here. A section no Control
+#     Program reads is ignored: a server not listed in [Servers], an indented header, or one for
+#     this machine with no ServerN naming it (LoadServiceList opens only the ServerN spellings).
 $serversLines = @('[Servers]', $CRLF, 'NoServers=1', $CRLF, 'Server1=TESTSRV', $CRLF, $CRLF)
-foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; Indent = '  '; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; NoServers = $true; Line = $legacyLine; Fails = $false })) {
-    $servers = if ($case.NoServers) { @() } else { $serversLines }
+$twoServersLines = @('[Servers]', $CRLF, 'NoServers=2', $CRLF, 'Server1=TESTSRV', $CRLF, 'Server2=OTHERSRV', $CRLF, $CRLF)
+foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Listed = $true; Line = $legacyLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; Indent = '  '; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; NoServers = $true; Line = $legacyLine; Fails = $false })) {
+    $servers = if ($case.NoServers) { @() } elseif ($case.Listed) { $twoServersLines } else { $serversLines }
     $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF) + $servers + @('[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "$($case.Indent)[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
     $site = New-Site $in
     $r = Invoke-Runbook $site
     if ($case.Fails) {
-        Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): refused" ($null -ne $r.Error -and "$($r.Error)" -like "*[[]$($case.Server) System Services[]]*" -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+        $expectedText = if ($case.Listed) { "*runs a CallLogger of its own*reload the services on $($case.Server) by hand*" } else { '*start CallLogger again on the next reload*' }
+        Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): refused" ($null -ne $r.Error -and "$($r.Error)" -like "*[[]$($case.Server) System Services[]]*" -and "$($r.Error)" -like $expectedText -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
         Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
     }
     else {
-        $why = if ($case.Indent) { 'an indented section the Control Program does not read' } elseif ($case.NoServers) { 'a section with no ServerN naming this machine' } else { "another server's section" }
+        $why = if ($case.Indent) { 'an indented section the Control Program does not read' } elseif ($case.NoServers) { 'a section with no ServerN naming this machine' } else { "an unlisted server's section" }
         Check "Server section ($($case.Server)): $why is ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
     }
     Remove-Site $site
