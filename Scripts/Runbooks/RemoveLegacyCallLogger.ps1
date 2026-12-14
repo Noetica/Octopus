@@ -1036,12 +1036,14 @@ if ($legacyLines.Count -eq 0) {
             # window title, which legacy shares, and the mutex is held by whichever CallLogger runs,
             # so without the line neither proves the holder is the new worker: after a partial
             # deployment, or a legacy started by hand, legacy can hold the mutex instead. Who holds
-            # it is then for the operator to check by process path.
+            # it is then for the operator to check by process path. Exactly one line and one
+            # Running entry: the deploy registers one and refuses a second, so more than one is a
+            # hand edit to correct before the state can be called complete.
             $runningNew = @($newEntries | Where-Object { [string]::Equals($_.Status, 'Running', [StringComparison]::OrdinalIgnoreCase) })
-            if ($newLines.Count -eq 0 -or $runningNew.Count -eq 0) {
-                throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no legacy CallLogger and the new worker is not in place in full ($($newLines.Count) active $newExecutable line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries, $($runningNew.Count) Running): a legacy CallLogger is running outside the Control Program, or the holder cannot be told apart. Check with Get-Process CallLogger | Select-Object Path: stop a legacy one (under the Synthesys server folder) by hand, or deploy or start the new worker through the Control Program, then run this runbook again. Nothing was changed."
+            if ($newLines.Count -ne 1 -or $runningNew.Count -ne 1) {
+                throw "A CallLogger process holds the $MutexName mutex, but the Control Program lists no legacy CallLogger and the new worker is not in place as exactly one service ($($newLines.Count) active $newExecutable line(s) in [$servicesSection], $($newEntries.Count) Control Program entry/entries, $($runningNew.Count) Running; one of each is expected): a legacy CallLogger is running outside the Control Program, the holder cannot be told apart, or the worker is registered twice. Check with Get-Process CallLogger | Select-Object Path: stop a legacy one (under the Synthesys server folder) by hand, deploy or start the new worker through the Control Program, or remove a duplicate $newExecutable line and reload, then run this runbook again. Nothing was changed."
             }
-            Write-Host "The new worker's $newExecutable line is active, its entry is Running and it holds the mutex: the cutover is complete. Nothing to do."
+            Write-Host "The new worker's one $newExecutable line is active, its entry is Running and it holds the mutex: the cutover is complete. Nothing to do."
             return
         }
         Write-Host 'The Control Program does not list it either, and no CallLogger is running. Nothing to do.'

@@ -274,8 +274,19 @@ $site = New-Site $typicalAfter -Services @{ $newId = $newValue; $otherId = $othe
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
-Check 'Retired, new entry Running but no INF line, mutex held: fails naming the process check' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place in full*0 active StartCallLogger.bat line(s)*' -and "$($r.Error)" -like '*Get-Process CallLogger*') "$($r.Error)"
+Check 'Retired, new entry Running but no INF line, mutex held: fails naming the process check' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place as exactly one service*0 active StartCallLogger.bat line(s)*' -and "$($r.Error)" -like '*Get-Process CallLogger*') "$($r.Error)"
 Check 'Retired, new entry Running but no INF line: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typicalAfter) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+# Two active new lines and two Running entries: registered twice (a hand edit; the deploy refuses a
+# second line), so not a completed cutover either.
+$twice = New-Inf $systemLines $callLoggerLines @($telephonyLine, ";$legacyLine", $newLine, $newLine, $historyLine)
+$secondNewId = '6f1c2b3a-4444-4444-8444-000000000004'
+$site = New-Site $twice -Services @{ $newId = $newValue; $secondNewId = $newValue; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Retired, new worker registered twice: fails naming the duplicate' ($null -ne $r.Error -and "$($r.Error)" -like '*2 active StartCallLogger.bat line(s)*2 Running*' -and "$($r.Error)" -like '*remove a duplicate*') "$($r.Error)"
+Check 'Retired, new worker registered twice: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $twice) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 $site = New-Site $typicalAfter -Services @{ $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
@@ -294,14 +305,14 @@ $site = New-Site $typicalAfter -Services @{ $newId = $stoppedNew; $otherId = $ot
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
-Check 'Retired, new entry Stopped but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place in full*0 Running*') "$($r.Error)"
+Check 'Retired, new entry Stopped but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place as exactly one service*0 Running*') "$($r.Error)"
 Remove-Site $site
 $in = New-Inf $systemLines $callLoggerLines @($telephonyLine, $newLine, ";$legacyLine", $historyLine)
 $site = New-Site $in -Services @{ $otherId = $otherValue }
 $heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
 $r = Invoke-Runbook $site -Mutex None -NoControlProgram
 $heldByTest.Dispose()
-Check 'Retired, new INF line only but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place in full*0 Running*') "$($r.Error)"
+Check 'Retired, new INF line only but mutex held: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*not in place as exactly one service*0 Running*') "$($r.Error)"
 Remove-Site $site
 
 # 3. InsertMethod: only an unset, blank or BulkClass tenant is cut over. Quotes are stripped as
