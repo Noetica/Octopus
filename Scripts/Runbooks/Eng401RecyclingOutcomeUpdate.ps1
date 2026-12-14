@@ -17,16 +17,22 @@ reported and no row is added, since Campaign Manager shows and saves the stored 
 Cutover:
 1. Pause ruleset editing in Campaign Manager and wait for any save in progress to finish.
    An editor or save that read a ruleset before Apply can write it back without the outcome.
-2. Run Apply. After the database update, Apply stops and starts NewRecyclingService on
-   the local VM. An Apply with no pending changes also restarts it, so a restart can be retried.
+2. Run Apply on its own. The Control Program has one shared request slot for all services
+   on the VM. Let any earlier service command finish before starting Apply. Until Apply
+   exits, operators leave the Core Services Control Panel idle and other runbooks and
+   deployments that issue service commands wait. Use this same sequence for each retry.
+   After the database update, Apply stops and starts the local NewRecyclingService.
+   An Apply with no pending changes also restarts it, so a restart can be retried.
    The operator running Apply checks the service in Synthesys Services Manager. If the
    automatic restart fails, monitor any pending request and let Starting or Stopping finish.
    If the service settles at Stopped, start it manually. Confirm Running before resuming campaigns.
 3. While editing is paused, run Preview. If it lists a ruleset or needs a catalogue row,
    run Apply and repeat Preview before continuing. Resolve any cutover warnings.
-4. Reload the migrated rulesets on any other receiving Recycling instances. Verify the
+4. Once the runbook and any manual recovery are complete, deploy the new projects.
+   Their deployments perform their own service stops and starts.
+5. Reload the migrated rulesets on any other receiving Recycling instances. Verify the
    ruleset IDs in each instance's load log before resuming the affected campaigns.
-5. Have users reopen Campaign Manager before editing rulesets again.
+6. Have users reopen Campaign Manager before editing rulesets again.
 
 .EXAMPLE
 .\Eng401RecyclingOutcomeUpdate.ps1
