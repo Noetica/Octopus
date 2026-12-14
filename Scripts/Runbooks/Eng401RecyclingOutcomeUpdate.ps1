@@ -109,6 +109,7 @@ function Invoke-RecyclingRestart($servicesKey, $controlKey) {
             if (!$requested -and $status -ne $transition) {
                 $request = '{0}:{1}' -f $operation, $serviceId
                 $controlKey.SetValue('Request', $request, [Microsoft.Win32.RegistryValueKind]::String)
+                $timer.Restart()
                 Write-Host "Requested $operation for $name."
                 $requested = $true
             }
