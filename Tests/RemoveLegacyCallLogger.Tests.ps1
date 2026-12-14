@@ -381,11 +381,15 @@ $r = Invoke-Runbook $site
 Assert-Bytes 'Commented new line (after rollback): legacy line commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
-# 6b. A server-specific [<server> System Services] section with a CallLogger line is refused; another
-#     server's section is not this machine's and is ignored.
-#     A server section the Control Program does not read (indented) is ignored too.
-foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; Indent = '  '; Line = $legacyLine; Fails = $false })) {
-    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "$($case.Indent)[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
+# 6b. A server-specific [<server> System Services] section the Control Program loads (a [Servers]
+#     ServerN names this machine) with a CallLogger line is refused; another server's section is
+#     not this machine's and is ignored. A section the Control Program does not read is ignored too:
+#     an indented one, or one for this machine with no ServerN naming it (LoadServiceList opens
+#     only the ServerN spellings).
+$serversLines = @('[Servers]', $CRLF, 'NoServers=1', $CRLF, 'Server1=TESTSRV', $CRLF, $CRLF)
+foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, @{ Server = 'TESTSRV'; Line = $newLine; Fails = $true }, @{ Server = 'OTHERSRV'; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; Indent = '  '; Line = $legacyLine; Fails = $false }, @{ Server = 'TESTSRV'; NoServers = $true; Line = $legacyLine; Fails = $false })) {
+    $servers = if ($case.NoServers) { @() } else { $serversLines }
+    $in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF) + $servers + @('[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, "$($case.Indent)[$($case.Server) System Services]", $CRLF, $case.Line, $CRLF))
     $site = New-Site $in
     $r = Invoke-Runbook $site
     if ($case.Fails) {
@@ -393,7 +397,7 @@ foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, 
         Check "Server section ($($case.Server), $($case.Line.Split(',')[0])): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
     }
     else {
-        $why = if ($case.Indent) { 'an indented section the Control Program does not read' } else { "another server's section" }
+        $why = if ($case.Indent) { 'an indented section the Control Program does not read' } elseif ($case.NoServers) { 'a section with no ServerN naming this machine' } else { "another server's section" }
         Check "Server section ($($case.Server)): $why is ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
     }
     Remove-Site $site
@@ -676,6 +680,24 @@ Remove-Site $site
 $site = New-Site $typical
 $r = Invoke-Runbook $site -ResolveServerName
 Check 'No MachineNameToUse: the computer name is used' ($null -ne $r.Error -and "$($r.Error)" -like "*not this machine ($env:COMPUTERNAME)*") "$($r.Error)"
+Remove-Site $site
+
+# 25. A read-only INF is refused before legacy is stopped: the INF writer would refuse it anyway.
+$site = New-Site $typical
+Set-ItemProperty -LiteralPath $site.Inf -Name IsReadOnly -Value $true
+$r = Invoke-Runbook $site
+Check 'Read-only INF: refused before the stop' ($null -ne $r.Error -and "$($r.Error)" -like '*is read-only*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Read-only INF: INF unchanged, nothing requested, legacy still Running' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0 -and (Get-ServiceValue $site $legacyId) -eq $legacyValue)
+Set-ItemProperty -LiteralPath $site.Inf -Name IsReadOnly -Value $false
+Remove-Site $site
+
+# 26. What the Control Program reads is read from the text before the first Ctrl-Z, as its
+#     text-mode reader stops there: a [System] Server after one is one it never sees.
+$in = ConvertTo-Bytes @('[System Services]', $CRLF, $legacyLine, $CRLF, '[Trailer]', $CRLF, 0x1A, $CRLF, '[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'Server after a Ctrl-Z: refused as not set' ($null -ne $r.Error -and "$($r.Error)" -like '*[[]System[]] Server is not set*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Server after a Ctrl-Z: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 
 if (Test-Path -Path $registryRoot) {

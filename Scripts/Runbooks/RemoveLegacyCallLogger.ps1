@@ -50,11 +50,15 @@
         (add-api-to-synthesys-inf.ps1) finds the section by the same rule, so an indented or
         differently cased header is refused: the Control Program does not read it and the new
         worker could not be registered into it, which would leave the tenant with no logger.
-      - No server-specific [<server> System Services] section of the INF holds an active CallLogger
-        line of either kind. The Control Program loads such a section for each [Servers] ServerN
-        that names this machine, compared without case, spelt as ServerN spells it, so every such
-        spelling is checked, and the machine name itself. This runbook edits only [System Services],
-        so such a line is refused with the section named.
+      - No server-specific [<server> System Services] section the Control Program loads holds an
+        active CallLogger line of either kind. It loads such a section for each [Servers] ServerN
+        that names this machine, compared without case, spelt as ServerN spells it, and no other,
+        so exactly those spellings are checked. This runbook edits only [System Services], so such
+        a line is refused with the section named.
+      - The INF can be replaced: it is not read-only and has no other name (hard link). The INF
+        writer refuses both, so they are checked before legacy is stopped rather than after.
+      Whatever the Control Program itself reads ([System] Server, [Servers], the server-specific
+      sections) is read from the text before any Ctrl-Z byte, since its text-mode reader stops there.
       - The new worker's StartCallLogger.bat entry is not already active, in the INF or in the
         Control Program. If it is, the cutover order was not followed. The Control Program stops a
         service by its window title, which both entries share, so the runbook refuses rather than
@@ -776,6 +780,20 @@ catch {
     throw "Could not read INF file ${infFile}: $(Get-ExceptionText $_) Nothing was changed."
 }
 
+# Write-InfFileSafely refuses a read-only INF and one with more than one name (hard link). Found
+# only at the write, after the Stop, they would leave legacy Stopped for nothing, so both are
+# checked here first. The writer keeps its own checks for a change made during the run.
+if ((New-Object System.IO.FileInfo($infFile)).IsReadOnly) {
+    throw "INF file ${infFile} is read-only, so its legacy line could not be commented out. Clear the read-only attribute, then run this runbook again. Nothing was changed."
+}
+$infNames = @(& fsutil hardlink list $infFile | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not check whether INF file ${infFile} has other names (hard links): fsutil exited with code $LASTEXITCODE. Nothing was changed."
+}
+if ($infNames.Count -gt 1) {
+    throw "INF file ${infFile} has $($infNames.Count) names (hard links): $($infNames -join ', '). Replacing it would leave the other names with the old settings, so the INF writer refuses it. Remove the other names, then run this runbook again. Nothing was changed."
+}
+
 # The Control Program (ServiceManager::LoadInfFile) skips a BOM and then reads the file with a
 # narrow fgets, so a UTF-16 or UTF-32 INF is not one it can read a section from, and the deploy's
 # registration script refuses it for that reason. Retiring legacy from one would leave the tenant
@@ -806,15 +824,26 @@ if ([System.Array]::IndexOf($fileBytes, [byte]0) -ge 0) {
 $body = $carrier.GetString($fileBytes, $preamble.Length, $fileBytes.Length - $preamble.Length)
 
 # Split into lines, keeping each line's own ending. A final empty piece with no ending is not a line.
-$lines = New-Object System.Collections.ArrayList
-$position = 0
-foreach ($match in [regex]::Matches($body, "\r\n|\n|\r")) {
-    [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position, $match.Index - $position); Ending = $match.Value })
-    $position = $match.Index + $match.Length
+function Split-InfLines([string]$Text) {
+    $result = New-Object System.Collections.ArrayList
+    $position = 0
+    foreach ($match in [regex]::Matches($Text, "\r\n|\n|\r")) {
+        [void]$result.Add([PSCustomObject]@{ Text = $Text.Substring($position, $match.Index - $position); Ending = $match.Value })
+        $position = $match.Index + $match.Length
+    }
+    if ($position -lt $Text.Length) {
+        [void]$result.Add([PSCustomObject]@{ Text = $Text.Substring($position); Ending = '' })
+    }
+    return ,$result
 }
-if ($position -lt $body.Length) {
-    [void]$lines.Add([PSCustomObject]@{ Text = $body.Substring($position); Ending = '' })
-}
+$lines = Split-InfLines $body
+
+# The Control Program opens the INF in text mode (fopen "rt"), so the first Ctrl-Z (0x1A) ends the
+# file for it. Everything read here as the Control Program reads it ([System] Server, [Servers], the
+# server-specific sections) is read from the text before that byte only, as it would be.
+$ctrlZ = $body.IndexOf([char]0x1A)
+$cpLines = $lines
+if ($ctrlZ -ge 0) { $cpLines = Split-InfLines ($body.Substring(0, $ctrlZ)) }
 
 # The deploy's registration script refuses an INF the Control Program would not read line for line
 # as the scripts do: fgets ends a line at LF only, so a bare CR is part of the line before it and a
@@ -860,7 +889,7 @@ Write-Host "[System] TenantName is $tenantName."
 #     CallLogger listed in [System Services] runs on the primary and the deploy registers the new
 #     worker there, so on a secondary this runbook would stop nothing and edit the primary's line.
 #     The value is read as the Control Program reads it: from a [System] header at column one.
-$serverValue = Get-ControlProgramProp $lines 'System' 'Server'
+$serverValue = Get-ControlProgramProp $cpLines 'System' 'Server'
 if ([string]::IsNullOrEmpty($serverValue)) {
     throw "[System] Server is not set in $infFile (read from a [System] header at column one, as the Control Program reads it), so the Control Program on this machine reads no [$servicesSection] and the deploy could not register the new worker there. Set it to the share the Control Program reads the INF from (\\$ServerName\Synthesys\), then run this runbook again. Nothing was changed."
 }
@@ -940,10 +969,8 @@ if ($null -eq $services) {
     throw "Section [$servicesSection] was not found in $infFile. Nothing was changed."
 }
 
-# The Control Program opens the INF in text mode (fopen "rt"), so the first Ctrl-Z (0x1A) ends the
-# file for it. A line at or after one is never read, and the deploy's registration script refuses a
-# Ctrl-Z before the end of [System Services], so it is refused here too.
-$ctrlZ = $body.IndexOf([char]0x1A)
+# A line at or after the first Ctrl-Z is never read by the Control Program, and the deploy's
+# registration script refuses a Ctrl-Z before the end of [System Services], so it is refused here too.
 if ($ctrlZ -ge 0) {
     $sectionEnd = 0
     for ($i = 0; $i -le $services.End; $i++) { $sectionEnd += $lines[$i].Text.Length + $lines[$i].Ending.Length }
@@ -967,26 +994,25 @@ foreach ($i in $legacyLines) {
 
 # The Control Program also loads [<server> System Services] for each [Servers] ServerN that names
 # this machine, compared without case, with the header spelt as ServerN spells it (ServiceManager.cpp,
-# LoadServiceList; NoServers is read as atoi reads it). This runbook edits only [System Services], so
-# a CallLogger line of either kind in such a section is refused by name. Each section is looked up by
-# the Control Program's rule (LookupServiceSection), so one it does not read is not refused. The
-# machine's own spelling is checked as well.
+# LoadServiceList; NoServers is read as atoi reads it), and no other such section. This runbook edits
+# only [System Services], so a CallLogger line of either kind in a section it loads is refused by
+# name. Each is looked up by the Control Program's rule (LookupServiceSection), from the text before
+# any Ctrl-Z, so a section the Control Program does not read is not refused.
 $serverSpellings = New-Object System.Collections.Generic.List[string]
-$serverSpellings.Add($ServerName)
 $serverCount = 0
-$noServers = Get-ControlProgramProp $lines 'Servers' 'NoServers'
+$noServers = Get-ControlProgramProp $cpLines 'Servers' 'NoServers'
 if ($null -ne $noServers -and $noServers -match '^[ \t]*([+-]?\d+)') { $serverCount = [int]$matches[1] }
 for ($n = 1; $n -le $serverCount; $n++) {
-    $spelling = Get-ControlProgramProp $lines 'Servers' "Server$n"
+    $spelling = Get-ControlProgramProp $cpLines 'Servers' "Server$n"
     if ([string]::IsNullOrEmpty($spelling)) { continue }
     if (-not [string]::Equals($spelling, $ServerName, [StringComparison]::OrdinalIgnoreCase)) { continue }
     if (-not $serverSpellings.Contains($spelling)) { $serverSpellings.Add($spelling) }
 }
 foreach ($spelling in $serverSpellings) {
-    $serverSection = Find-ServicesSection $lines "$spelling $servicesSection"
+    $serverSection = Find-ServicesSection $cpLines "$spelling $servicesSection"
     if ($null -eq $serverSection) { continue }
     foreach ($executable in @($legacyExecutable, $newExecutable)) {
-        if (@(Get-ServiceLines $lines $serverSection $executable).Count -gt 0) {
+        if (@(Get-ServiceLines $cpLines $serverSection $executable).Count -gt 0) {
             throw "[$spelling $servicesSection] in $infFile has an active $executable line. This runbook edits only [$servicesSection], and a server-specific entry would start CallLogger again on the next reload. Comment that line out or move it to [$servicesSection] by hand, reload the services, then run this runbook again. Nothing was changed."
         }
     }
