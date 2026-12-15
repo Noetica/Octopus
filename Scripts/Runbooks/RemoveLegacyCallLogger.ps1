@@ -23,6 +23,9 @@
       - [CallLogger] InsertMethod is unset, blank or BulkClass. The new worker ports only BulkClass
         and refuses to start on any other value, so a tenant set to BulkFiles or InsertStatement
         keeps the legacy CallLogger: the runbook stops and names the value it found.
+      - [CallLogger] BulkPacks, when set, is a whole number. Both CallLoggers int.Parse it as they
+        start, so a running legacy does not show a later bad edit until it is restarted; retiring it
+        on that value would leave the new worker unable to start and legacy unable to come back.
       - [System] TenantName is set, non-blank and plain ASCII. The worker's PhUtilDotNetCore refuses
         to start otherwise (ENG-1133), which would leave the tenant with no CallLogger at all.
       - [System] Server names this machine as the primary Synthesys server: upper-cased, it starts
@@ -915,6 +918,25 @@ if (-not [string]::IsNullOrEmpty($insertMethod) -and -not [string]::Equals($inse
 }
 if ([string]::IsNullOrEmpty($insertMethod)) { Write-Host '[CallLogger] InsertMethod is unset: BulkClass, the default.' }
 else { Write-Host "[CallLogger] InsertMethod is $insertMethod." }
+
+# 1b. [CallLogger] BulkPacks is the one setting both CallLoggers parse strictly at start-up
+#     (int.Parse in CallLoggerSettings and in legacy): a value that is not a whole number stops
+#     either one as it starts. The running legacy read its value when it started, so a later edit
+#     only shows once it is restarted; retiring it here would then leave the new worker unable to
+#     start and legacy unable to come back until the INF is repaired. A missing key is the default
+#     (1); an empty value is not (GetPrivateProfileString returns it as empty, which does not parse).
+#     Read as the worker reads it (quotes and surrounding blanks removed) and judged as int.Parse
+#     judges it: optional sign, digits, surrounding whitespace, within Int32.
+$bulkPacks = $null
+if ($null -ne $callLoggerSection) { $bulkPacks = Get-SectionValue $lines $callLoggerSection 'BulkPacks' }
+if ($null -ne $bulkPacks) {
+    $parsed = 0
+    $whole = $bulkPacks -match '^[\t\n\v\f\r ]*[+-]?[0-9]+[\t\n\v\f\r ]*$'
+    if (-not $whole -or -not [int]::TryParse($bulkPacks.Trim([char[]]"`t`n`v`f`r "), [ref]$parsed)) {
+        throw "[CallLogger] BulkPacks is '$bulkPacks' in $infFile, which is not a whole number. The new statistics worker and the legacy CallLogger both refuse to start on it (int.Parse), so retiring legacy now would leave this tenant with no CallLogger that can start. Correct the value (or remove the line for the default of 1), then run this runbook again. Nothing was changed."
+    }
+    Write-Host "[CallLogger] BulkPacks is $parsed."
+}
 
 # 2. The new worker's PhUtilDotNetCore refuses to start without a plain-ASCII TenantName (ENG-1133).
 $tenantName = $null

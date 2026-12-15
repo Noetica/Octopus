@@ -366,6 +366,27 @@ foreach ($case in @(@('InsertMethod=bulkclass'), @('InsertMethod='), @('InsertMe
     Remove-Site $site
 }
 
+# 3b. BulkPacks: both CallLoggers int.Parse it at start-up, so a value that is not a whole number
+#     (an empty one included: GetPrivateProfileString returns it empty, not as the default) is
+#     refused before the stop, naming the value. A missing key, surrounding blanks, a sign, zero and
+#     a quoted value are accepted as int.Parse accepts them.
+foreach ($case in @('BulkPacks=many', 'BulkPacks=', 'BulkPacks=1.5', 'BulkPacks=1,000', 'BulkPacks=4294967296', 'bulkpacks = 2x')) {
+    $in = New-Inf $systemLines @('BulkLockTimeout=30000', $case) @($legacyLine)
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "BulkPacks refused ($case): fails naming the value" ($null -ne $r.Error -and "$($r.Error)" -like '*BulkPacks is*not a whole number*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "BulkPacks refused ($case): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+foreach ($case in @('BulkPacks=4', 'BulkPacks =  12 ', 'BulkPacks=+2', 'BulkPacks=0', 'BulkPacks="3"', ';BulkPacks=many')) {
+    $in = New-Inf $systemLines @('BulkLockTimeout=30000', $case) @($legacyLine)
+    $expected = New-Inf $systemLines @('BulkLockTimeout=30000', $case) @(";$legacyLine")
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "BulkPacks accepted ($case): line commented out" ($null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $expected)) "$($r.Error)"
+    Remove-Site $site
+}
+
 # 4. TenantName: the new worker refuses to start without a plain-ASCII value, so the runbook refuses first.
 $tenantCases = @(
     @{ Label = 'missing key'; Inf = (New-Inf @('HybridDialler=no') $callLoggerLines @($legacyLine)) },
