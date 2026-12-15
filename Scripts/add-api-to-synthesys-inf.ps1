@@ -81,7 +81,7 @@
 
 .PARAMETER SettleSeconds
     How long the entry must keep reading Running before the step succeeds. Defaults
-    to 10; the Control Program refreshes the status it lists every 3 seconds.
+    to 10. For a positive interval, allow another 3 seconds for the final status refresh.
 
 .EXAMPLE
     .\add-api-to-synthesys-inf.ps1
@@ -732,6 +732,9 @@ function Confirm-StaysRunning {
     # but proves nothing.
     Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
     $settled = (Get-Date).AddSeconds($SettleSeconds)
+    # TOD advances every second, but service status only refreshes every 3 seconds.
+    # Allow a full refresh interval for a stop just before the end of the check.
+    if ($SettleSeconds -gt 0) { $settled = $settled.AddSeconds(3) }
     $deadline = $settled.AddSeconds($StartTimeoutSeconds)
     while ($true) {
         if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {

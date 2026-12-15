@@ -103,9 +103,12 @@ function Start-Target {
         if ($status -eq 'Running') {
             if ($null -eq $runningSince) {
                 $runningSince = Get-Date
-                $deadline = $runningSince.AddSeconds($script:settleSeconds + $script:startTimeoutSeconds)
+                # TOD advances every second, but service status only refreshes every 3 seconds.
+                # Allow a full refresh interval for a stop just before the end of the check.
+                $confirmAfter = $runningSince.AddSeconds($script:settleSeconds + 3)
+                $deadline = $confirmAfter.AddSeconds($script:startTimeoutSeconds)
             }
-            if ((Get-Date) -ge $runningSince.AddSeconds($script:settleSeconds)) {
+            if ((Get-Date) -ge $confirmAfter) {
                 $script:logger.Log('Info', "$($target.Name) is Running.")
                 return
             }
