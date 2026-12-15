@@ -71,8 +71,13 @@ function Start-Target {
     $requested = $false
     $idleHeartbeat = $null
     $runningSince = $null
+    # The status is refreshed every 3 seconds on its own timer, so after a hang TOD can move on before the
+    # status does. A gap of more than 3 seconds between readings therefore starts the settle check again,
+    # and the 6 extra seconds cover one refresh plus a gap just short of that.
+    $settleTotal = $script:settleSeconds + 6
     $status = $target.Status
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastHeartbeat = $timer.Elapsed
     $deadline = [TimeSpan]::FromSeconds($script:startTimeoutSeconds)
 
     while ($true) {
@@ -96,6 +101,8 @@ function Start-Target {
         if ($null -eq $idleHeartbeat) { $idleHeartbeat = $control['TOD'].Value }
         if ($control['TOD'].Value -eq $idleHeartbeat) { continue }
         $idleHeartbeat = $control['TOD'].Value
+        $heartbeatGap = $timer.Elapsed - $lastHeartbeat
+        $lastHeartbeat = $timer.Elapsed
 
         $entry = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
         if ($null -eq $entry) { throw "The Control Program no longer lists $($target.Name) ($($target.UUID))." }
@@ -104,12 +111,10 @@ function Start-Target {
         if ($status -eq 'Running') {
             if ($null -eq $runningSince) {
                 $runningSince = $timer.Elapsed
-                # TOD advances every second, but service status only refreshes every 3 seconds.
-                # Allow a full refresh interval for a stop just before the end of the check.
-                $confirmAfter = $runningSince + [TimeSpan]::FromSeconds($script:settleSeconds + 3)
-                $deadline = $confirmAfter + [TimeSpan]::FromSeconds($script:startTimeoutSeconds)
+                $deadline = $runningSince + [TimeSpan]::FromSeconds($settleTotal + $script:startTimeoutSeconds)
             }
-            if ($timer.Elapsed -ge $confirmAfter) {
+            elseif ($heartbeatGap.TotalSeconds -gt 3) { $runningSince = $timer.Elapsed }
+            if ($timer.Elapsed -ge $runningSince + [TimeSpan]::FromSeconds($settleTotal)) {
                 $script:logger.Log('Info', "$($target.Name) is Running.")
                 return
             }

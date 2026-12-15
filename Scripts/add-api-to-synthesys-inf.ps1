@@ -81,7 +81,8 @@
 
 .PARAMETER SettleSeconds
     How long the entry must keep reading Running before the step succeeds. Defaults
-    to 10. For a positive interval, allow another 3 seconds for the final status refresh.
+    to 10. Allow another 6 seconds for the last status refresh. The interval starts again if the
+    Control Program stops writing TOD for more than 3 seconds. 0 takes a single reading.
 
 .EXAMPLE
     .\add-api-to-synthesys-inf.ps1
@@ -731,11 +732,12 @@ function Confirm-StaysRunning {
     # Every reading needs a new TOD first: if the Control Program hangs, the last status stays listed
     # but proves nothing.
     Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
-    $confirmationSeconds = $SettleSeconds
-    # TOD advances every second, but service status only refreshes every 3 seconds.
-    # Allow a full refresh interval for a stop just before the end of the check.
-    if ($SettleSeconds -gt 0) { $confirmationSeconds += 3 }
+    # The status is refreshed every 3 seconds on its own timer, so after a hang TOD can move on before the
+    # status does. A gap of more than 3 seconds between heartbeats therefore starts the check again, and
+    # the 6 extra seconds cover one refresh plus a gap just short of that.
+    $confirmationSeconds = if ($SettleSeconds -gt 0) { $SettleSeconds + 6 } else { 0 }
     $settleTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $heartbeatTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $deadline = (Get-Date).AddSeconds($confirmationSeconds + $StartTimeoutSeconds)
     while ($true) {
         if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
@@ -745,6 +747,8 @@ function Confirm-StaysRunning {
         if (-not [string]::Equals($current, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
             throw "$PackageName started but did not stay running: it now reads '$current'. $infState Check the service's own log, then start it by hand in the Control Program."
         }
+        if ($heartbeatTimer.Elapsed.TotalSeconds -gt 3) { $settleTimer.Restart() }
+        $heartbeatTimer.Restart()
         if ($settleTimer.Elapsed.TotalSeconds -ge $confirmationSeconds) { break }
     }
     Write-Host "## $PackageName is Running."

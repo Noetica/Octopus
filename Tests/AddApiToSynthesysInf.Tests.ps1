@@ -132,6 +132,8 @@ function Start-FakeControlProgram {
     # StartThenStops: the entry reads Running, then Stopped 1.5 s later.
     # StartingElsewhereStops: an entry that reads Starting settles at Running, then Stopped 2 s later.
     # FreezesAfterStart: as Normal, but no TOD or status change from 1 s after the start.
+    # StallsThenStops: as Normal, then no TOD for 7 s from 1 s after the start; TOD resumes 1.5 s before
+    # the entry reads Stopped.
     # StartingSettlesRunning / StartingSettlesStopped: as Normal, and 1.5 s after the reload every
     # entry that reads Starting settles at Running or Stopped, as a worker coming up (or failing)
     # on its own would.  QueuedStart: as Normal, but right after the reload someone else queues
@@ -204,6 +206,11 @@ function Start-FakeControlProgram {
                 }
             }
             if ($behaviour -eq 'FreezesAfterStart' -and $null -ne $ranAt -and ((Get-Date) - $ranAt).TotalMilliseconds -gt 1000) { Start-Sleep -Seconds 60 }
+            if ($behaviour -eq 'StallsThenStops' -and $null -ne $ranAt) {
+                $age = ((Get-Date) - $ranAt).TotalMilliseconds
+                if ($age -gt 1000 -and -not $stalled) { $stalled = $true; Start-Sleep -Seconds 7 }
+                elseif ($age -gt 9500) { Set-ItemProperty -LiteralPath $services -Name $ranId -Value ((Get-ItemProperty -LiteralPath $services).$ranId -replace ',Running$', ',Stopped') }
+            }
             if ($behaviour -eq 'StartingElsewhereStops' -and $null -ne $reloadAt) {
                 $age = ((Get-Date) - $reloadAt).TotalMilliseconds
                 $from, $to = if ($age -gt 3500) { ',Running$', ',Stopped' } elseif ($age -gt 1500) { ',Starting$', ',Running' } else { '^$', '' }
@@ -617,6 +624,10 @@ Remove-Site $site
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'FreezesAfterStart' -Settle 3
 Check 'Control Program hangs after the entry reads Running: fails, one start' ("$($r.Error)" -like '*heartbeat*' -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $in
+$r = Invoke-Script $site -Behaviour 'StallsThenStops' -Settle 3
+Check 'Control Program stalls and the service stops: fails, though the heartbeat is back before the status changes' ("$($r.Error)" -like '*did not stay running*' -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
 Remove-Site $site
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'StartStuck'

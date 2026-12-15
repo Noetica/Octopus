@@ -45,12 +45,14 @@ function Start-FakeControlProgram {
     # StartedElsewhere: something else has already started it, and it reads Running after 1.5 s.
     # StartedElsewhereDies: the same, but it reads Stopped 2 s after that.
     # FreezesAfterStart: as Normal, then the Control Program hangs: no more TOD or status changes.
+    # StallsThenDies: the Control Program stalls for 7 s; TOD resumes 1.5 s before the status reads Stopped.
+    # StallsAndRecovers: it stalls for 4 s, and the service stays up.
     # In every case a second Start while the service is up, or coming up, leaves it Stopped for good.
     param([string]$Behaviour, [string]$Control, [string]$Services, [string]$Log)
     Start-Job -ArgumentList $Behaviour, $Control, $Services, $Log, $serviceId -ScriptBlock {
         param($behaviour, $control, $services, $log, $id)
         function Set-Status($status) { Set-ItemProperty -LiteralPath $services -Name $id -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$status" }
-        $startedAt = $null; $killed = $false; $tick = 0
+        $startedAt = $null; $killed = $false; $tick = 0; $stalled = $false
         if ($behaviour -like 'StartedElsewhere*') { $startedAt = Get-Date }
         $until = (Get-Date).AddSeconds(90)
         while ((Get-Date) -lt $until) {
@@ -59,6 +61,10 @@ function Start-FakeControlProgram {
                 if ($behaviour -in 'Normal', 'StartedElsewhere', 'FreezesAfterStart' -and $age -ge 1.5) { Set-Status 'Running' }
                 if ($behaviour -eq 'StartedElsewhereDies' -and $age -ge 1.5) { if ($age -ge 3.5) { Set-Status 'Stopped' } else { Set-Status 'Running' } }
                 if ($behaviour -eq 'FreezesAfterStart' -and $age -ge 2.5) { Start-Sleep -Seconds 60 }
+                if ($behaviour -like 'Stalls*') {
+                    if ($behaviour -eq 'StallsThenDies' -and $age -ge 11) { Set-Status 'Stopped' } elseif ($age -ge 1.5) { Set-Status 'Running' }
+                    if ($age -ge 2.5 -and -not $stalled) { $stalled = $true; Start-Sleep -Seconds $(if ($behaviour -eq 'StallsThenDies') { 7 } else { 4 }) }
+                }
                 if ($behaviour -eq 'SlotBlocked' -and $age -ge 1.5) {
                     Set-Status 'Running'
                     Set-ItemProperty -LiteralPath $control -Name 'Request' -Value 'ReloadServices'
@@ -149,6 +155,12 @@ try {
 
     $r = Invoke-Case -Behaviour 'FreezesAfterStart'
     Check 'Control Program hangs after the service reads Running: the step fails' ("$($r.Error)" -like '*Gave up waiting*' -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'StallsThenDies'
+    Check 'Control Program stalls and the service dies: the step fails, though the heartbeat is back before the status changes' ("$($r.Error)" -like '*did not stay running*' -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'StallsAndRecovers'
+    Check 'Control Program stalls and the service stays up: passes, one request' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
 
     $r = Invoke-Case -Status 'Running'
     Check 'Already Running: nothing requested' ($null -eq $r.Error -and $r.Starts -eq 0) $r.Text
