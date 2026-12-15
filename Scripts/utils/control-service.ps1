@@ -37,20 +37,35 @@ function Resolve-Targets {
         $values = Get-ItemProperty -Path $script:serviceManager | ForEach-Object { $_.PSObject.Properties }
 
         $matched = foreach ($target in $targets) {
-            # A service is selected by its name, the first field of its record, never by text elsewhere in
-            # the record: a description that mentions another service's name must not select it.
-            $name = $target.Trim()
-            $items = $values | Where-Object { $name -and ([string]$_.Value).Split(',')[0].Trim() -eq $name }
-            foreach ($item in $items) {
-                $props = $item.Value.Split(',')
-                if ($props.Count -eq 5) {
-                    [PSCustomObject]@{
+            # A service is selected by its name, the first field of its record, or by its executable,
+            # the third, being Start<name>.bat, the file the registration step writes and the key it uses
+            # to recognise a registration made under another name. Never by text elsewhere in the record:
+            # a description that mentions another service's name must not select it. Two records for one
+            # name is an ambiguity the caller is told about, not a pair of requests.
+            $wanted = $target.Trim()
+            if (-not $wanted) { continue }
+            $launcher = "Start$wanted.bat"
+            $found = @()
+            foreach ($item in $values) {
+                $props = ([string]$item.Value).Split(',')
+                if ($props.Count -ne 5) { continue }
+                $name = $props[0].Trim()
+                $executable = $props[2].Trim()
+                $cut = $executable.LastIndexOfAny([char[]]'\/')
+                if ($cut -ge 0) { $executable = $executable.Substring($cut + 1) }
+                if ($name -eq $wanted -or $executable -eq $launcher) {
+                    $found += [PSCustomObject]@{
                         UUID   = $item.Name
                         Name   = $props[0]
                         Status = $props[4]
                     }
                 }
             }
+            if ($found.Count -gt 1) {
+                $list = @($found | ForEach-Object { "$($_.Name) ($($_.UUID), $($_.Status))" }) -join '; '
+                throw "The Control Program lists more than one service for '$wanted': $list. Remove the duplicate registration (the INF line or the service list entry), reload the services by hand, then deploy again."
+            }
+            $found
         }
 
         if ($matched.Count -eq 0) {
@@ -59,7 +74,7 @@ function Resolve-Targets {
         }
     } while ($matched.Count -eq 0 -and $attempt -lt $maxRetries)
 
-    return $matched | Sort-Object -Property Name -Unique
+    return $matched | Sort-Object -Property UUID -Unique
 }
 
  
@@ -191,13 +206,8 @@ function Assert-TargetStatus {
         [Parameter(Mandatory = $true)] [PSCustomObject]$target
     )
 
-    # Get the item from registry again to check the status
-    $check = Get-ItemProperty -Path $script:serviceManager |
-        ForEach-Object { $_.PSObject.Properties } |
-            Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target.Name.Trim() }
-
-            # Split the value string, select first and last items (name, status)
-    $script:logger.Log('Info', "Checking target - $($check.Value.Split(',')[0..-1] | ConvertTo-Json -Compress)")
+    # Read the record again by its id, the one thing that cannot collide with another service.
+    $check = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
 
     if ($check) {
         # Dump the check
@@ -213,13 +223,8 @@ function Assert-TargetStatusChanging {
         [Parameter(Mandatory = $true)] [PSCustomObject]$target
     )
 
-    # Get the item from registry again to check the status
-    $check = Get-ItemProperty -Path $script:serviceManager |
-        ForEach-Object { $_.PSObject.Properties } |
-            Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target.Name.Trim() }
-
-            # Split the value string, select first and last items (name, status)
-    $script:logger.Log('Info', "Checking target - $($check.Value.Split(',')[0..-1] | ConvertTo-Json -Compress)")
+    # Read the record again by its id, the one thing that cannot collide with another service.
+    $check = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
 
     if ($check) {
         # Dump the check
@@ -250,8 +255,8 @@ function Use-ControlService {
         New-ItemProperty -Path $script:controlPanel -Name 'Request' -Value $execute
     }
     else {
-        # Validate targets (allows partial targets to be provided, e.g. *board* -> 'DasboardAPI')
-        # This also allows matching on target Description strings
+        # Resolve each name to the one service registered under it, by exact name or by its
+        # Start<name>.bat executable (see Resolve-Targets); partial names and descriptions do not match.
         # Correct names and current statuses will be returned into $matched
         $matched = Resolve-Targets -targets $targets
         if ($matched) {
