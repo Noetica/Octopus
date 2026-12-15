@@ -481,14 +481,15 @@ function Send-ControlRequestIfIdle([string]$Path, [string]$Request) {
     return $true
 }
 
-function Wait-ForNextHeartbeat([string]$Path, [datetime]$Deadline) {
+function Wait-ForNextHeartbeat([string]$Path, [double]$Seconds) {
     # The Control Program writes TOD (the time of day, to the second) after each request check, and
     # it checks once a second, so TOD changing after a request was taken means the work the request
-    # started has finished. $true when it changed before the deadline. The caller has checked that
+    # started has finished. $true when it changed within $Seconds. The caller has checked that
     # TOD is written at all.
     $before = Get-ControlProgramValue $Path 'TOD'
     if ($null -eq $before) { return $false }
-    while ((Get-Date) -lt $Deadline) {
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
         Start-Sleep -Milliseconds 250
         $now = Get-ControlProgramValue $Path 'TOD'
         if ($now -ne $before) { return $true }
@@ -692,7 +693,7 @@ if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $ReloadTimeoutS
 }
 # The request is deleted before the refresh runs, so an entry listed now may be about to go.
 $deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
-if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+if (-not (Wait-ForNextHeartbeat $ControlPanelPath $ReloadTimeoutSeconds)) {
     throw "The Control Program took the reload request but wrote no further TOD heartbeat within $ReloadTimeoutSeconds seconds, so whether the reload finished is unknown. $infState $byHand"
 }
 $listed = @()
@@ -738,9 +739,10 @@ function Confirm-StaysRunning {
     $confirmationSeconds = if ($SettleSeconds -gt 0) { $SettleSeconds + 6 } else { 0 }
     $settleTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $heartbeatTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $deadline = (Get-Date).AddSeconds($confirmationSeconds + $StartTimeoutSeconds)
+    $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $totalSeconds = $confirmationSeconds + $StartTimeoutSeconds
     while ($true) {
-        if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+        if (-not (Wait-ForNextHeartbeat $ControlPanelPath ($totalSeconds - $totalTimer.Elapsed.TotalSeconds))) {
             throw "$PackageName read Running, but the Control Program then wrote no further TOD heartbeat, so whether it stayed running is unknown. $infState Check that the Control Program and $PackageName are running."
         }
         $current = Get-EntryStatus $entry.Id
@@ -787,7 +789,7 @@ while ($true) {
     if (Test-RequestPending $ControlPanelPath) {
         throw "The Control Program did not take an earlier request within $StartTimeoutSeconds seconds, so $PackageName was not started. $infState Check that the Control Program is running, then start $PackageName by hand."
     }
-    if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+    if (-not (Wait-ForNextHeartbeat $ControlPanelPath ($deadline - (Get-Date)).TotalSeconds)) {
         throw "The Control Program took an earlier request but wrote no further TOD heartbeat within $StartTimeoutSeconds seconds, so $PackageName was not started. $infState Check that the Control Program is running, then start $PackageName by hand."
     }
     $status = Get-EntryStatus $entry.Id

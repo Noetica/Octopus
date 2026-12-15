@@ -296,7 +296,7 @@ function Start-FakeControlProgram {
 function Invoke-Script {
     # Runs the script on $Site with a fake Control Program (unless -NoControlProgram). Returns the
     # error, or $null on success, and the INF's bytes afterwards.
-    param($Site, [string]$Behaviour = 'Normal', [switch]$UseOctopusVariables, [string]$Package = $script:package, [int]$Timeout = 5, [int]$StartTimeout = 4, [int]$Settle = 0, [switch]$NoControlProgram)
+    param($Site, [string]$Behaviour = 'Normal', [switch]$UseOctopusVariables, [string]$Package = $script:package, [int]$Timeout = 5, [int]$StartTimeout = 4, [int]$Settle = 0, [switch]$NoControlProgram, [switch]$ClockJumps)
     $job = $null
     if (-not $NoControlProgram) {
         $job = Start-FakeControlProgram $Site $Behaviour
@@ -310,6 +310,19 @@ function Invoke-Script {
             Start-Sleep -Milliseconds 100
         }
         if ((Get-Date) -ge $ready) { throw "The fake Control Program did not become ready for $($Site.Dir)" }
+    }
+    if ($ClockJumps) {
+        # The script sees the clock go forward an hour, 1.5 s after the service first reads Running.
+        $clock = @{ Running = $null; Services = $Site.Services }
+        function Get-Date {
+            if ($null -eq $clock.Running) {
+                $listed = (Get-ItemProperty -LiteralPath $clock.Services).PSObject.Properties | Where-Object { $_.Value -like '*StartCallLogger.bat*,Running' }
+                if ($listed) { $clock.Running = [System.Diagnostics.Stopwatch]::StartNew() }
+            }
+            $now = [datetime]::Now
+            if ($null -ne $clock.Running -and $clock.Running.Elapsed.TotalSeconds -gt 1.5) { $now = $now.AddHours(1) }
+            return $now
+        }
     }
     $err = $null
     try {
@@ -628,6 +641,10 @@ Remove-Site $site
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'StallsThenStops' -Settle 3
 Check 'Control Program stalls and the service stops: fails, though the heartbeat is back before the status changes' ("$($r.Error)" -like '*did not stay running*' -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $in
+$r = Invoke-Script $site -Settle 3 -ClockJumps
+Check 'Clock goes forward an hour during the stays-running check: passes, one start' ((Test-Registered $site $r) -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
 Remove-Site $site
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'StartStuck'
