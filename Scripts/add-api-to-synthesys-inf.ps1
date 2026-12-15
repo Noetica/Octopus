@@ -8,7 +8,7 @@
     adds Start<Package>.bat,<Package>,<Package>,30 to [System Services] unless an active line for
     Start<Package>.bat is already there, asks the Control Program to reload its service list, waits
     until the reload has finished and the Control Program lists exactly one entry for
-    Start<Package>.bat, then starts that entry by its id and waits until it reads Running.
+    Start<Package>.bat, then starts that entry by its id and waits until it reads Running and stays so.
 
     The INF is changed the same way as Write-OctopusVariablesToInf.ps1 changes it (DEF-323): it is
     read as bytes, the one line is inserted after the section's last non-blank line with that line's
@@ -51,6 +51,8 @@
         Running within -StartTimeoutSeconds of the start request. An entry that reads Starting is
         left to finish and never started over, because the Control Program stops a service before
         it starts it; the start request goes only to an entry that reads Stopped.
+      - the entry stops reading Running within -SettleSeconds of first reading it, whoever started it,
+        or the Control Program writes no new TOD to confirm it is still running (ENG-1268).
     Earlier versions printed a warning in most of those cases and went on to reload and start, so a
     deploy could finish green with no service registered, and started by name through a resolver
     that matched the name anywhere in any entry.
@@ -76,6 +78,11 @@
 .PARAMETER StartTimeoutSeconds
     How long to wait for the start request to be taken and the entry to read Running. Defaults to
     120; the Control Program reports Starting for up to 180 seconds after a start.
+
+.PARAMETER SettleSeconds
+    How long the entry must keep reading Running before the step succeeds. Defaults
+    to 10. Allow another 6 seconds for the last status refresh. The interval starts again if the
+    Control Program stops writing TOD for more than 3 seconds. 0 takes a single reading.
 
 .EXAMPLE
     .\add-api-to-synthesys-inf.ps1
@@ -103,7 +110,11 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 900)]
-    [int]$StartTimeoutSeconds = 120
+    [int]$StartTimeoutSeconds = 120,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 300)]
+    [int]$SettleSeconds = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -470,17 +481,29 @@ function Send-ControlRequestIfIdle([string]$Path, [string]$Request) {
     return $true
 }
 
-function Wait-ForNextHeartbeat([string]$Path, [datetime]$Deadline) {
+$script:HeartbeatClock = [System.Diagnostics.Stopwatch]::StartNew()
+
+function Wait-ForNextHeartbeat([string]$Path, [double]$Seconds) {
     # The Control Program writes TOD (the time of day, to the second) after each request check, and
     # it checks once a second, so TOD changing after a request was taken means the work the request
-    # started has finished. $true when it changed before the deadline. The caller has checked that
-    # TOD is written at all.
+    # started has finished. $true when it changed within $Seconds. The caller has checked that
+    # TOD is written at all. $script:Heartbeat holds when the read that saw the change began (ReadAt) and
+    # ended (SeenBy), and when the read before it began (NotBefore: TOD had not changed yet), in seconds on
+    # $script:HeartbeatClock.
+    $notBefore = $script:HeartbeatClock.Elapsed.TotalSeconds
     $before = Get-ControlProgramValue $Path 'TOD'
     if ($null -eq $before) { return $false }
-    while ((Get-Date) -lt $Deadline) {
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
         Start-Sleep -Milliseconds 250
+        $readAt = $script:HeartbeatClock.Elapsed.TotalSeconds
         $now = Get-ControlProgramValue $Path 'TOD'
-        if ($now -ne $before) { return $true }
+        $seenBy = $script:HeartbeatClock.Elapsed.TotalSeconds
+        if ($now -ne $before) {
+            $script:Heartbeat = @{ NotBefore = $notBefore; ReadAt = $readAt; SeenBy = $seenBy }
+            return $true
+        }
+        $notBefore = $readAt
     }
     return $false
 }
@@ -681,7 +704,7 @@ if (-not (Send-ControlRequest $ControlPanelPath 'ReloadServices' $ReloadTimeoutS
 }
 # The request is deleted before the refresh runs, so an entry listed now may be about to go.
 $deadline = (Get-Date).AddSeconds($ReloadTimeoutSeconds)
-if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+if (-not (Wait-ForNextHeartbeat $ControlPanelPath $ReloadTimeoutSeconds)) {
     throw "The Control Program took the reload request but wrote no further TOD heartbeat within $ReloadTimeoutSeconds seconds, so whether the reload finished is unknown. $infState $byHand"
 }
 $listed = @()
@@ -717,6 +740,34 @@ function Get-EntryStatus([string]$Id) {
     return $current[0].Status
 }
 
+function Confirm-StaysRunning {
+    # Every reading needs a new TOD first: if the Control Program hangs, the last status stays listed
+    # but proves nothing.
+    Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
+    # The status is refreshed every 3 seconds on its own timer, so after a hang TOD can move on before the
+    # status does. A gap of more than 3 seconds between heartbeats therefore starts the check again, and
+    # the 6 extra seconds cover one refresh plus a gap just short of that. A registry read can be slow, so
+    # the gap runs from just before one heartbeat was read to just after the next, and the check only passes
+    # on a heartbeat that was not there yet when an earlier read began after the time was up.
+    $confirmationSeconds = if ($SettleSeconds -gt 0) { $SettleSeconds + 6 } else { 0 }
+    $runningSince = $script:HeartbeatClock.Elapsed.TotalSeconds
+    $lastBeatReadAt = $runningSince
+    $giveUpAt = $runningSince + $confirmationSeconds + $StartTimeoutSeconds
+    while ($true) {
+        if (-not (Wait-ForNextHeartbeat $ControlPanelPath ($giveUpAt - $script:HeartbeatClock.Elapsed.TotalSeconds))) {
+            throw "$PackageName read Running, but the Control Program's TOD heartbeat then stopped or kept stalling, so whether it stayed running is unknown. $infState Check that the Control Program and $PackageName are running."
+        }
+        $current = Get-EntryStatus $entry.Id
+        if (-not [string]::Equals($current, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "$PackageName started but did not stay running: it now reads '$current'. $infState Check the service's own log, then start it by hand in the Control Program."
+        }
+        if ($script:Heartbeat.SeenBy - $lastBeatReadAt -gt 3) { $runningSince = $script:Heartbeat.SeenBy }
+        $lastBeatReadAt = $script:Heartbeat.ReadAt
+        if ($script:Heartbeat.NotBefore - $runningSince -ge $confirmationSeconds) { break }
+    }
+    Write-Host "## $PackageName is Running."
+}
+
 # The Control Program's Start stops the process first (SynthesysService::Start calls Stop), so a
 # start sent to an entry that reads Starting would kill a worker that is coming up normally, and one
 # sent while it reads Stopping would race the stop. Wait for either to settle, and start only from
@@ -736,7 +787,8 @@ while ($true) {
         }
     }
     if ([string]::Equals($status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
-        Write-Host "## $PackageName is Running. Nothing to start."
+        Write-Host "## $PackageName is already Running. Nothing to start."
+        Confirm-StaysRunning
         return
     }
     if (-not [string]::Equals($status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
@@ -749,7 +801,7 @@ while ($true) {
     if (Test-RequestPending $ControlPanelPath) {
         throw "The Control Program did not take an earlier request within $StartTimeoutSeconds seconds, so $PackageName was not started. $infState Check that the Control Program is running, then start $PackageName by hand."
     }
-    if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+    if (-not (Wait-ForNextHeartbeat $ControlPanelPath ($deadline - (Get-Date)).TotalSeconds)) {
         throw "The Control Program took an earlier request but wrote no further TOD heartbeat within $StartTimeoutSeconds seconds, so $PackageName was not started. $infState Check that the Control Program is running, then start $PackageName by hand."
     }
     $status = Get-EntryStatus $entry.Id
@@ -775,4 +827,4 @@ while ($true) {
     }
     Start-Sleep -Milliseconds 1000
 }
-Write-Host "## $PackageName is Running."
+Confirm-StaysRunning
