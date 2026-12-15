@@ -492,14 +492,16 @@ Check 'Registry Server folder without Spool\CallLogger: refused' ($null -ne $r.E
 Remove-Site $site
 # Another installation with a spool of its own: no etc\synthesys.inf under it, or one that differs
 # from the INF being edited. Both refused; the site's own folder is accepted.
-foreach ($case in @(@{ Label = 'no INF'; Inf = $null; Text = '*no readable etc\synthesys.inf*' }, @{ Label = 'different INF'; Inf = $typicalAfter; Text = '*is another installation*' })) {
+foreach ($case in @(@{ Label = 'no INF'; Inf = $null; Text = '*no readable etc\synthesys.inf*' }, @{ Label = 'different INF'; Inf = $typicalAfter; Text = '*is another installation*' }, @{ Label = 'identical copy of the INF'; Inf = $typical; Text = '*is a copy of this installation*' })) {
     $site = New-Site $typical
     $other = Join-Path $site.Dir 'other'
     New-Item -ItemType Directory -Path (Join-Path $other 'Spool\CallLogger') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $other 'etc') -Force | Out-Null
-    if ($null -ne $case.Inf) { [System.IO.File]::WriteAllBytes((Join-Path $other 'etc\synthesys.inf'), $case.Inf) }
     $in = New-Inf @('TenantName=Contoso', $serverLine, "LocalServerPath=$other\") $callLoggerLines @($legacyLine)
     [System.IO.File]::WriteAllBytes($site.Inf, $in)
+    # The identical copy is a copy of the INF as edited (the same bytes), so only the file identity differs.
+    if ($case.Label -eq 'identical copy of the INF') { [System.IO.File]::WriteAllBytes((Join-Path $other 'etc\synthesys.inf'), $in) }
+    elseif ($null -ne $case.Inf) { [System.IO.File]::WriteAllBytes((Join-Path $other 'etc\synthesys.inf'), $case.Inf) }
     $r = Invoke-Runbook $site
     Check "Server path is another installation ($($case.Label)): refused" ($null -ne $r.Error -and "$($r.Error)" -like $case.Text -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
     Check "Server path is another installation ($($case.Label)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)

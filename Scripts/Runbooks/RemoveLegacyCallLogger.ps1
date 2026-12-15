@@ -65,7 +65,9 @@
         install the x64 worker cannot use. The variables are read twice, from this process's
         environment and from the machine environment the Control Program's services inherit, and
         every host either chooses must pass: the apphost runs with the Control Program's
-        environment, not this runbook's.
+        environment, not this runbook's. What the running Control Program inherited cannot be
+        read from here, so the runbook states the rule: after setting, changing or removing either
+        variable, restart the Control Program before deploying the worker.
       - [System Services] has an active line whose executable is CallLogger.exe. If it has none, the
         legacy CallLogger is already retired: the runbook says so and changes nothing, except that a
         legacy entry the Control Program still lists is reloaded away.
@@ -526,6 +528,47 @@ namespace Noetica.Octopus {
 function Read-ProfileValue([string]$Section, [string]$Key, [string]$Fallback, [string]$File) {
     return [Noetica.Octopus.PrivateProfile]::Get($Section, $Key, $Fallback, $File)
 }
+
+# Whether two paths name the same file: the volume serial number and file index Windows reports for
+# an open handle (GetFileInformationByHandle), which a share serves from its volume, so a local path
+# and its UNC alias agree while an identical copy elsewhere does not. Read-only.
+if (-not ('Noetica.Octopus.FileIdentity' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace Noetica.Octopus {
+    public static class FileIdentity {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Info {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+        public static string Get(string path) {
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                Info info;
+                if (!GetFileInformationByHandle(stream.SafeFileHandle, out info)) {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                }
+                return info.VolumeSerialNumber.ToString("X8") + ":" + info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+            }
+        }
+    }
+}
+'@
+}
+function Get-FileIdentity([string]$Path) { return [Noetica.Octopus.FileIdentity]::Get($Path) }
 
 function Get-LeafName([string]$Text) {
     # The file name of an executable field, with or without a folder, trimmed as the Control
@@ -1162,6 +1205,11 @@ catch {
 if ($read -ne $fileBytes.Length -or ([Convert]::ToBase64String($workerBytes) -cne [Convert]::ToBase64String($fileBytes))) {
     throw "The INF the new statistics worker will read, $workerInf (the registry value Server with etc\synthesys.inf appended, as PhUtil derives it), is not the file this runbook is editing, ${infFile}: their contents differ. Retiring legacy in one file while the worker reads another would leave the tenant with a logger reading the wrong configuration or none. Point the runbook at the worker's file (-InfPath or Noetica.Inf), or correct the registry value, then run this runbook again. Nothing was changed."
 }
+try { $sameFile = ((Get-FileIdentity $workerInf) -ceq (Get-FileIdentity $infFile)) }
+catch { throw "Could not compare the INF the new statistics worker will read, $workerInf, with the one being edited, ${infFile}: $(Get-ExceptionText $_) Nothing was changed." }
+if (-not $sameFile) {
+    throw "The INF the new statistics worker will read, $workerInf (the registry value Server with etc\synthesys.inf appended, as PhUtil derives it), holds the same bytes as the INF this runbook is editing, ${infFile}, but is not the same file (Windows reports a different volume or file index): it is a copy. Retiring legacy in one file while the worker reads another would leave the tenant with a logger reading the wrong configuration. Point the runbook at the worker's file (-InfPath or Noetica.Inf), or correct the registry value, then run this runbook again. Nothing was changed."
+}
 Write-Host "The worker's INF, $workerInf, is the file being edited."
 $registryParts = $registryServer.Split([char[]]'\', 4)
 $registryHost = if ($registryParts.Count -gt 2) { $registryParts[2] } else { '' }
@@ -1203,8 +1251,8 @@ if (-not (Test-Path -LiteralPath $workerSpool -PathType Container)) {
     throw "The new statistics worker's server path, $workerServerPath, has no Spool\CallLogger folder under it, so it is not where the legacy CallLogger has been reading. The worker would create a fresh, empty spool there and read Running while statistics and history pile up in the real one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
 }
 # And it must be this installation, not another one with a spool of its own: its etc\synthesys.inf
-# must be the INF being edited (the same bytes). Two byte-identical installations cannot be told
-# apart without writing into the spool, which a preflight does not do.
+# must be the INF being edited, the same file by volume and file index, not only the same bytes,
+# so a copied installation is told apart from a local path and its share alias.
 $rootInf = Join-Path $workerRoot 'etc\synthesys.inf'
 try { $rootInfBytes = [System.IO.File]::ReadAllBytes($rootInf) }
 catch {
@@ -1212,6 +1260,11 @@ catch {
 }
 if ([Convert]::ToBase64String($rootInfBytes) -cne [Convert]::ToBase64String($fileBytes)) {
     throw "The new statistics worker's server path, $workerServerPath, is another installation: its etc\synthesys.inf differs from the INF this runbook is editing ($infFile). The worker would run on that installation's spool while statistics and history pile up in this one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+}
+try { $sameInstallation = ((Get-FileIdentity $rootInf) -ceq (Get-FileIdentity $infFile)) }
+catch { throw "Could not compare $rootInf with the INF being edited, ${infFile}: $(Get-ExceptionText $_) Nothing was changed." }
+if (-not $sameInstallation) {
+    throw "The new statistics worker's server path, $workerServerPath, is a copy of this installation: its etc\synthesys.inf holds the same bytes as the INF this runbook is editing ($infFile) but is not the same file (Windows reports a different volume or file index). The worker would run on that copy's spool while statistics and history pile up in this one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
 }
 Write-Host "The worker's spool will be $workerSpool."
 
@@ -1299,6 +1352,10 @@ foreach ($candidate in $dotnetCandidates) {
     $dotnetChecked[$candidateKey] = $true
     Test-DotnetHost $candidate.Path $candidate.ChosenBy
 }
+# What the running Control Program inherited cannot be read from here, so the rule is stated: a
+# DOTNET_ROOT variable set or changed since it started reaches the worker only after a restart.
+$restartNote = "Prerequisite: the worker's apphost runs with the environment the Control Program had when it started. If DOTNET_ROOT_X64 or DOTNET_ROOT was set, changed or removed since, restart the Control Program (Synthesys Core Services) before deploying the new worker."
+if (@($dotnetCandidates | Where-Object { $_.ChosenBy -like 'chosen by *' }).Count -gt 0) { Write-Warning $restartNote } else { Write-Host $restartNote }
 
 # 4. The legacy line. Its executable is CallLogger.exe; the new worker's line starts StartCallLogger.bat.
 # The section is found as the Control Program and the deploy's registration script find it. An

@@ -200,6 +200,7 @@ function Test-DotNetInstalled {
 
     if ($script:Launcher -eq 'AppHost') {
         Write-Host 'The services start by their own executable (apphost), which finds this install through DOTNET_ROOT, the registered install location or Program Files, never the PATH. The PATH is not checked.'
+        Write-Host 'Note: a service inherits the environment the Control Program had when it started. If DOTNET_ROOT_X64 or DOTNET_ROOT was set, changed or removed since, restart the Control Program (Synthesys Core Services) before deploying.'
         return $true
     }
 
