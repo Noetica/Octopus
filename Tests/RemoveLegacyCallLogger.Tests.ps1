@@ -396,6 +396,20 @@ $r = Invoke-Runbook $site
 Check 'InsertMethod read as the worker reads it (BOM-hidden first section, BulkFiles in the second): refused' ($null -ne $r.Error -and "$($r.Error)" -like "*InsertMethod is 'BulkFiles'*" -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
 Check 'InsertMethod read as the worker reads it: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
+# A literal value equal to the runbook's own missing-key fallback is still a value, not a missing key.
+foreach ($case in @(@{ Line = 'InsertMethod=<<not set>>'; Text = "*InsertMethod is '<<not set>>'*" }, @{ Line = 'BulkPacks=<<not set>>'; Text = '*BulkPacks is*not a whole number*' }, @{ Line = 'BulkLockTimeout=<<not set either>>'; Text = "*BulkLockTimeout is '<<not set either>>'*" })) {
+    $in = New-Inf $systemLines @($case.Line) @($legacyLine)
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "Literal fallback text ($($case.Line)): refused as a value" ($null -ne $r.Error -and "$($r.Error)" -like $case.Text -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "Literal fallback text ($($case.Line)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+$in = New-Inf @('TenantName=Contoso', $serverLine, 'LocalServerPath=<<not set>>') $callLoggerLines @($legacyLine)
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'Literal fallback text (LocalServerPath=<<not set>>): refused as a relative path' ($null -ne $r.Error -and "$($r.Error)" -like '*not an absolute path*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Remove-Site $site
 
 # 3b. BulkPacks: both CallLoggers int.Parse it at start-up, so a value that is not a whole number
 #     (an empty one included: GetPrivateProfileString returns it empty, not as the default) is

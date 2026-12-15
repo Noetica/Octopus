@@ -993,14 +993,19 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
 # PhUtil reads it with (Read-ProfileValue), not through this runbook's own parser: the two can
 # differ (a UTF-8 byte order mark hides a first-line header from the Windows call, a repeated
 # section is read from the first one it recognises), and what the worker will see is what counts.
-# The parser serves the Control Program's values and the edit itself. A missing key comes back as
-# $missingMarker; an empty value comes back empty, as it does to the worker.
-$missingMarker = '<<not set>>'
-function Get-CallLoggerValue([string]$Key) {
-    $value = Read-ProfileValue 'CallLogger' $Key $missingMarker $infFile
-    if ($value -ceq $missingMarker) { return $null }
-    return $value
+# The parser serves the Control Program's values and the edit itself. A missing key returns the
+# fallback, so a key is read twice with two different fallbacks and is missing only when it returns
+# both: a literal value equal to one of them is then still a value. An empty value comes back
+# empty, as it does to the worker.
+function Read-WorkerValue([string]$Section, [string]$Key) {
+    # The value as the worker reads it, or $null when the key is not there.
+    $first = Read-ProfileValue $Section $Key '<<not set>>' $infFile
+    if ($first -cne '<<not set>>') { return $first }
+    $second = Read-ProfileValue $Section $Key '<<not set either>>' $infFile
+    if ($second -cne '<<not set either>>') { return $second }
+    return $null
 }
+function Get-CallLoggerValue([string]$Key) { return Read-WorkerValue 'CallLogger' $Key }
 
 # 1. Only a BulkClass tenant is cut over. Legacy treats an unset or blank value as BulkClass.
 $insertMethod = Get-CallLoggerValue 'InsertMethod'
@@ -1157,8 +1162,8 @@ Write-Host "The worker's INF, $workerInf, is the file being edited."
 $registryParts = $registryServer.Split([char[]]'\', 4)
 $registryHost = if ($registryParts.Count -gt 2) { $registryParts[2] } else { '' }
 if ($registryHost -ceq $ServerName) {
-    $localServerPath = Read-ProfileValue 'System' 'LocalServerPath' $missingMarker $infFile
-    if ($localServerPath -ceq $missingMarker) {
+    $localServerPath = Read-WorkerValue 'System' 'LocalServerPath'
+    if ($null -eq $localServerPath) {
         $workerServerPath = $registryServer
         Write-Host "[System] LocalServerPath is not set: the worker's server path is the registry Server value, $workerServerPath."
     }
