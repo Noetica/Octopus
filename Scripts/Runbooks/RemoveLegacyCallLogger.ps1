@@ -49,6 +49,9 @@
         worker's own folder, read by nothing else) and the registry Server value stands in when it
         is not set; on any other machine the registry Server value is a UNC path, as PhUtil
         requires. Legacy computes its path the same way, so a bad edit shows only at a restart.
+        The registry Server value (32-bit view, the one PhUtil reads) ends with a backslash, since
+        PhUtil appends etc\synthesys.inf to it as it is where legacy joins the parts, and the file
+        so named opens for reading and holds the same bytes as the INF this runbook edits.
       - An x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x with no prerelease suffix) is
         installed where the worker's apphost will look for it: DOTNET_ROOT_X64 or DOTNET_ROOT if
         set, else the x64 install location the installer registers under HKLM\SOFTWARE\dotnet\Setup,
@@ -147,6 +150,11 @@
     The host file looked for under a DOTNET_ROOT folder. Defaults to dotnet.exe; the tests pass the
     name of their fake host.
 
+.PARAMETER WorkerInfPath
+    The synthesys.inf PhUtil reads for the worker. By default it is derived as PhUtil derives it, the
+    registry Server value with etc\synthesys.inf appended; the tests pass their site's file, since
+    their registry value names a share that does not exist.
+
 .PARAMETER ServerName
     This machine's name as the Control Program knows it, compared with [System] Server and with
     the [Servers] ServerN values. By default it is read as the Control Program reads it (params.cpp,
@@ -197,6 +205,9 @@ param(
     [Parameter(Mandatory = $false)]
     [ValidateNotNullOrEmpty()]
     [string]$DotnetHostName = 'dotnet.exe',
+
+    [Parameter(Mandatory = $false)]
+    [string]$WorkerInfPath,
 
     [Parameter(Mandatory = $false)]
     [string]$ServerName,
@@ -810,10 +821,14 @@ function Wait-ForCallLoggerExit([datetime]$Deadline) {
 # computer name. It reads the key without KEY_WOW64_64KEY, so a 32-bit build sees the 32-bit view:
 # that view is read first, then the 64-bit one. The computer name is the fallback when neither
 # holds the value.
-function Get-SynthesysValue([string]$Path, [string]$Name) {
-    # A string value under the Synthesys key, 32-bit view first; $null when it is not there.
+function Get-SynthesysValue([string]$Path, [string]$Name, [switch]$Registry32Only) {
+    # A string value under the Synthesys key, 32-bit view first, then the 64-bit one unless
+    # -Registry32Only (PhUtil's SynthesysRegistry reads the 32-bit view alone); $null when it is
+    # not there.
     if ($Path -like 'HKLM:\*') {
-        foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+        $views = @([Microsoft.Win32.RegistryView]::Registry32)
+        if (-not $Registry32Only) { $views += [Microsoft.Win32.RegistryView]::Registry64 }
+        foreach ($view in $views) {
             $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
             try {
                 $key = $hive.OpenSubKey($Path.Substring('HKLM:\'.Length))
@@ -1094,10 +1109,39 @@ Write-Host "[System] Server is ${serverValue}: this machine is the primary serve
 #     value is returned empty, which makes the spool a relative folder under the worker's own
 #     directory, read by no producer. On any other machine the registry value is the path and must
 #     be UNC, or PhUtil throws. LocalServerPath is read with the worker's call (see TenantName).
-$registryServer = Get-SynthesysValue $SynthesysKeyPath 'Server'
+$registryServer = Get-SynthesysValue $SynthesysKeyPath 'Server' -Registry32Only
 if ([string]::IsNullOrWhiteSpace($registryServer)) {
-    throw "The registry value Server under $SynthesysKeyPath is not set. PhUtil takes the new statistics worker's server path from it (and the legacy CallLogger's), so the worker could not find its spool. Set it to the Synthesys share (\\$ServerName\Synthesys\), then run this runbook again. Nothing was changed."
+    throw "The registry value Server under $SynthesysKeyPath (32-bit view, the one PhUtil reads) is not set. PhUtil takes the new statistics worker's server path from it (and the legacy CallLogger's), so the worker could not find its spool. Set it to the Synthesys share (\\$ServerName\Synthesys\), then run this runbook again. Nothing was changed."
 }
+# The worker's INF is that value with etc\synthesys.inf appended by plain concatenation (PhUtil,
+# LegacyInf.Path); legacy joins the two with Path.Combine, which forgives a missing separator, so a
+# value without one runs legacy today and leaves the worker with no INF to read. The file it names
+# must open for reading, as PhUtil opens it, and be the file this runbook is about to edit (the
+# same bytes: the runbook's path is usually the local one, the worker's the share).
+if (-not $registryServer.EndsWith('\', [StringComparison]::Ordinal)) {
+    throw "The registry value Server under $SynthesysKeyPath is '$registryServer', without a trailing backslash. PhUtil appends etc\synthesys.inf to it as it is, so the new statistics worker would look for '${registryServer}etc\synthesys.inf', find no INF and refuse to start, while the legacy CallLogger joins the two parts and runs. Add the trailing backslash, then run this runbook again. Nothing was changed."
+}
+$workerInf = if ([string]::IsNullOrWhiteSpace($WorkerInfPath)) { "${registryServer}etc\synthesys.inf" } else { $WorkerInfPath }
+try {
+    $workerStream = New-Object System.IO.FileStream($workerInf, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    try {
+        $workerBytes = New-Object byte[] $workerStream.Length
+        $read = 0
+        while ($read -lt $workerBytes.Length) {
+            $n = $workerStream.Read($workerBytes, $read, $workerBytes.Length - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+    }
+    finally { $workerStream.Dispose() }
+}
+catch {
+    throw "The INF the new statistics worker will read, $workerInf (the registry value Server with etc\synthesys.inf appended, as PhUtil derives it), could not be opened from here: $(Get-ExceptionText $_) The worker refuses to start without it. Check that the share is reachable and the file is there (this runbook is editing $infFile), then run this runbook again. Nothing was changed."
+}
+if ($read -ne $fileBytes.Length -or ([Convert]::ToBase64String($workerBytes) -cne [Convert]::ToBase64String($fileBytes))) {
+    throw "The INF the new statistics worker will read, $workerInf (the registry value Server with etc\synthesys.inf appended, as PhUtil derives it), is not the file this runbook is editing, ${infFile}: their contents differ. Retiring legacy in one file while the worker reads another would leave the tenant with a logger reading the wrong configuration or none. Point the runbook at the worker's file (-InfPath or Noetica.Inf), or correct the registry value, then run this runbook again. Nothing was changed."
+}
+Write-Host "The worker's INF, $workerInf, is the file being edited."
 $registryParts = $registryServer.Split([char[]]'\', 4)
 $registryHost = if ($registryParts.Count -gt 2) { $registryParts[2] } else { '' }
 $missingMarker = '<<LocalServerPath not set>>'

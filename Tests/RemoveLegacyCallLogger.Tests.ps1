@@ -201,9 +201,11 @@ function Invoke-Runbook {
     if (-not $NoControlProgram) { $job = Start-FakeControlProgram $Site $Behaviour $Mutex }
     # The runbook reads the Synthesys key for MachineNameToUse (with -ResolveServerName) and for
     # Server; the site's key stands in for the live one.
-    $server = @{ ServerName = 'TESTSRV'; SynthesysKeyPath = $Site.Key }
-    if ($ResolveServerName) { $server = @{ SynthesysKeyPath = $Site.Key } }
-    $server += $Extra
+    # -WorkerInfPath: the site's registry Server names a share that does not exist, so the file
+    # PhUtil would derive from it is given outright.
+    $server = @{ ServerName = 'TESTSRV'; SynthesysKeyPath = $Site.Key; WorkerInfPath = $Site.Inf }
+    if ($ResolveServerName) { $server = @{ SynthesysKeyPath = $Site.Key; WorkerInfPath = $Site.Inf } }
+    foreach ($name in $Extra.Keys) { $server[$name] = $Extra[$name] }
     $err = $null
     $warnings = @()
     try {
@@ -464,6 +466,27 @@ New-ItemProperty -LiteralPath $site.Key -Name 'MachineNameToUse' -Value 'testsrv
 Set-ItemProperty -LiteralPath $site.Key -Name 'Server' -Value 'C:\Synthesys\'
 $r = Invoke-Runbook $site -ResolveServerName
 Check 'Registry Server not UNC and MachineNameToUse in another case: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*requires a UNC path*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Remove-Site $site
+# The worker's INF is registry Server + etc\synthesys.inf by plain concatenation (legacy joins the
+# parts), so a value without a trailing backslash is refused; the file so named must open and be
+# the one the runbook edits.
+$site = New-Site $typical
+Set-ItemProperty -LiteralPath $site.Key -Name 'Server' -Value '\TESTSRV\Synthesys'
+$r = Invoke-Runbook $site
+Check 'Registry Server without a trailing backslash: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*without a trailing backslash*Synthesysetc\synthesys.inf*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Registry Server without a trailing backslash: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical
+$r = Invoke-Runbook $site -Extra @{ WorkerInfPath = (Join-Path $site.Dir 'etc\synthesys.inf') }
+Check "Worker's INF missing: refused" ($null -ne $r.Error -and "$($r.Error)" -like '*could not be opened from here*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check "Worker's INF missing: INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical
+$otherInf = Join-Path $site.Dir 'other.inf'
+[System.IO.File]::WriteAllBytes($otherInf, $typicalAfter)
+$r = Invoke-Runbook $site -Extra @{ WorkerInfPath = $otherInf }
+Check "Worker's INF is another file: refused" ($null -ne $r.Error -and "$($r.Error)" -like '*is not the file this runbook is editing*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check "Worker's INF is another file: INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 
 # 4. TenantName: the new worker refuses to start without a plain-ASCII value, so the runbook refuses first.
@@ -804,7 +827,7 @@ function Invoke-Child {
     # Windows PowerShell turns the child's stderr into a terminating error under Stop; the exit code
     # and output are what this test reads.
     $ErrorActionPreference = 'Continue'
-    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -ServerName 'TESTSRV' -SynthesysKeyPath $Site.Key -StopTimeoutSeconds 20 -Confirm 2>&1 }
+    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -ServerName 'TESTSRV' -SynthesysKeyPath $Site.Key -WorkerInfPath $Site.Inf -StopTimeoutSeconds 20 -Confirm 2>&1 }
     finally { $ErrorActionPreference = 'Stop' }
     return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = @($output | ForEach-Object { "$_" }) }
 }
