@@ -73,11 +73,14 @@ function Start-Target {
     $runningSince = $null
     # The status is refreshed every 3 seconds on its own timer, so after a hang TOD can move on before the
     # status does. A gap of more than 3 seconds between readings therefore starts the settle check again,
-    # and the 6 extra seconds cover one refresh plus a gap just short of that.
+    # and the 6 extra seconds cover one refresh plus a gap just short of that. A registry read can be slow,
+    # so the gap runs from just before one heartbeat was read to just after the next, and the check only
+    # passes on a heartbeat that was not there yet when an earlier read began after the time was up.
     $settleTotal = $script:settleSeconds + 6
     $status = $target.Status
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
-    $lastHeartbeat = $timer.Elapsed
+    $lastBeatReadAt = $timer.Elapsed
+    $readAt = $timer.Elapsed
     $deadline = [TimeSpan]::FromSeconds($script:startTimeoutSeconds)
 
     while ($true) {
@@ -90,7 +93,10 @@ function Start-Target {
         # The Control Program removes a request before acting on it and writes TOD after every check,
         # so the status is only read when TOD has changed with no request waiting. Every reading needs
         # a new TOD: if the Control Program hangs, the last status stays listed but proves nothing.
+        $previousReadAt = $readAt
+        $readAt = $timer.Elapsed
         $control = (Get-ItemProperty -Path $script:controlPanel).PSObject.Properties
+        $seenBy = $timer.Elapsed
         if ($null -ne $control['Request']) {
             $idleHeartbeat = $null
             continue
@@ -101,8 +107,8 @@ function Start-Target {
         if ($null -eq $idleHeartbeat) { $idleHeartbeat = $control['TOD'].Value }
         if ($control['TOD'].Value -eq $idleHeartbeat) { continue }
         $idleHeartbeat = $control['TOD'].Value
-        $heartbeatGap = $timer.Elapsed - $lastHeartbeat
-        $lastHeartbeat = $timer.Elapsed
+        $heartbeatGap = $seenBy - $lastBeatReadAt
+        $lastBeatReadAt = $readAt
 
         $entry = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
         if ($null -eq $entry) { throw "The Control Program no longer lists $($target.Name) ($($target.UUID))." }
@@ -114,7 +120,7 @@ function Start-Target {
                 $deadline = $runningSince + [TimeSpan]::FromSeconds($settleTotal + $script:startTimeoutSeconds)
             }
             elseif ($heartbeatGap.TotalSeconds -gt 3) { $runningSince = $timer.Elapsed }
-            if ($timer.Elapsed -ge $runningSince + [TimeSpan]::FromSeconds($settleTotal)) {
+            if ($previousReadAt -ge $runningSince + [TimeSpan]::FromSeconds($settleTotal)) {
                 $script:logger.Log('Info', "$($target.Name) is Running.")
                 return
             }

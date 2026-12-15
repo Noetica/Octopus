@@ -481,18 +481,29 @@ function Send-ControlRequestIfIdle([string]$Path, [string]$Request) {
     return $true
 }
 
+$script:HeartbeatClock = [System.Diagnostics.Stopwatch]::StartNew()
+
 function Wait-ForNextHeartbeat([string]$Path, [double]$Seconds) {
     # The Control Program writes TOD (the time of day, to the second) after each request check, and
     # it checks once a second, so TOD changing after a request was taken means the work the request
     # started has finished. $true when it changed within $Seconds. The caller has checked that
-    # TOD is written at all.
+    # TOD is written at all. $script:Heartbeat holds when the read that saw the change began (ReadAt) and
+    # ended (SeenBy), and when the read before it began (NotBefore: TOD had not changed yet), in seconds on
+    # $script:HeartbeatClock.
+    $notBefore = $script:HeartbeatClock.Elapsed.TotalSeconds
     $before = Get-ControlProgramValue $Path 'TOD'
     if ($null -eq $before) { return $false }
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
         Start-Sleep -Milliseconds 250
+        $readAt = $script:HeartbeatClock.Elapsed.TotalSeconds
         $now = Get-ControlProgramValue $Path 'TOD'
-        if ($now -ne $before) { return $true }
+        $seenBy = $script:HeartbeatClock.Elapsed.TotalSeconds
+        if ($now -ne $before) {
+            $script:Heartbeat = @{ NotBefore = $notBefore; ReadAt = $readAt; SeenBy = $seenBy }
+            return $true
+        }
+        $notBefore = $readAt
     }
     return $false
 }
@@ -735,23 +746,24 @@ function Confirm-StaysRunning {
     Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
     # The status is refreshed every 3 seconds on its own timer, so after a hang TOD can move on before the
     # status does. A gap of more than 3 seconds between heartbeats therefore starts the check again, and
-    # the 6 extra seconds cover one refresh plus a gap just short of that.
+    # the 6 extra seconds cover one refresh plus a gap just short of that. A registry read can be slow, so
+    # the gap runs from just before one heartbeat was read to just after the next, and the check only passes
+    # on a heartbeat that was not there yet when an earlier read began after the time was up.
     $confirmationSeconds = if ($SettleSeconds -gt 0) { $SettleSeconds + 6 } else { 0 }
-    $settleTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $heartbeatTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $totalSeconds = $confirmationSeconds + $StartTimeoutSeconds
+    $runningSince = $script:HeartbeatClock.Elapsed.TotalSeconds
+    $lastBeatReadAt = $runningSince
+    $giveUpAt = $runningSince + $confirmationSeconds + $StartTimeoutSeconds
     while ($true) {
-        if (-not (Wait-ForNextHeartbeat $ControlPanelPath ($totalSeconds - $totalTimer.Elapsed.TotalSeconds))) {
-            throw "$PackageName read Running, but the Control Program then wrote no further TOD heartbeat, so whether it stayed running is unknown. $infState Check that the Control Program and $PackageName are running."
+        if (-not (Wait-ForNextHeartbeat $ControlPanelPath ($giveUpAt - $script:HeartbeatClock.Elapsed.TotalSeconds))) {
+            throw "$PackageName read Running, but the Control Program's TOD heartbeat then stopped or kept stalling, so whether it stayed running is unknown. $infState Check that the Control Program and $PackageName are running."
         }
         $current = Get-EntryStatus $entry.Id
         if (-not [string]::Equals($current, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
             throw "$PackageName started but did not stay running: it now reads '$current'. $infState Check the service's own log, then start it by hand in the Control Program."
         }
-        if ($heartbeatTimer.Elapsed.TotalSeconds -gt 3) { $settleTimer.Restart() }
-        $heartbeatTimer.Restart()
-        if ($settleTimer.Elapsed.TotalSeconds -ge $confirmationSeconds) { break }
+        if ($script:Heartbeat.SeenBy - $lastBeatReadAt -gt 3) { $runningSince = $script:Heartbeat.SeenBy }
+        $lastBeatReadAt = $script:Heartbeat.ReadAt
+        if ($script:Heartbeat.NotBefore - $runningSince -ge $confirmationSeconds) { break }
     }
     Write-Host "## $PackageName is Running."
 }

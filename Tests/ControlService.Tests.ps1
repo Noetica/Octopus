@@ -47,12 +47,13 @@ function Start-FakeControlProgram {
     # FreezesAfterStart: as Normal, then the Control Program hangs: no more TOD or status changes.
     # StallsThenDies: the Control Program stalls for 7 s; TOD resumes 1.5 s before the status reads Stopped.
     # StallsAndRecovers: it stalls for 4 s, and the service stays up.
+    # WhenTold: as Normal, until the test writes a Tell value: Die stops the service, Freeze hangs the fake.
     # In every case a second Start while the service is up, or coming up, leaves it Stopped for good.
     param([string]$Behaviour, [string]$Control, [string]$Services, [string]$Log)
     Start-Job -ArgumentList $Behaviour, $Control, $Services, $Log, $serviceId -ScriptBlock {
         param($behaviour, $control, $services, $log, $id)
         function Set-Status($status) { Set-ItemProperty -LiteralPath $services -Name $id -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$status" }
-        $startedAt = $null; $killed = $false; $tick = 0; $stalled = $false
+        $startedAt = $null; $killed = $false; $tick = 0; $stalled = $false; $told = $null
         if ($behaviour -like 'StartedElsewhere*') { $startedAt = Get-Date }
         $until = (Get-Date).AddSeconds(90)
         while ((Get-Date) -lt $until) {
@@ -61,6 +62,11 @@ function Start-FakeControlProgram {
                 if ($behaviour -in 'Normal', 'StartedElsewhere', 'FreezesAfterStart' -and $age -ge 1.5) { Set-Status 'Running' }
                 if ($behaviour -eq 'StartedElsewhereDies' -and $age -ge 1.5) { if ($age -ge 3.5) { Set-Status 'Stopped' } else { Set-Status 'Running' } }
                 if ($behaviour -eq 'FreezesAfterStart' -and $age -ge 2.5) { Start-Sleep -Seconds 60 }
+                if ($behaviour -eq 'WhenTold') {
+                    $told = (Get-ItemProperty -LiteralPath $control -Name 'Tell' -ErrorAction SilentlyContinue).Tell
+                    if ($told -eq 'Freeze') { Start-Sleep -Seconds 60 }
+                    if ($told -eq 'Die') { Set-Status 'Stopped' } elseif ($age -ge 1.5) { Set-Status 'Running' }
+                }
                 if ($behaviour -like 'Stalls*') {
                     if ($behaviour -eq 'StallsThenDies' -and $age -ge 11) { Set-Status 'Stopped' } elseif ($age -ge 1.5) { Set-Status 'Running' }
                     if ($age -ge 2.5 -and -not $stalled) { $stalled = $true; Start-Sleep -Seconds $(if ($behaviour -eq 'StallsThenDies') { 7 } else { 4 }) }
@@ -95,7 +101,9 @@ function Start-FakeControlProgram {
 
 function Invoke-Case {
     # Runs one start or stop and returns the error (or $null), the requests taken and the last status.
-    param([string]$Behaviour = 'Normal', [string]$Status = 'Stopped', [string]$Operation = 'Start')
+    # -SlowRead Status or Heartbeat: 8.5 s after the service first reads Running, one read of that key takes
+    # its value, tells the fake -Tell, and only returns 2 s later.
+    param([string]$Behaviour = 'Normal', [string]$Status = 'Stopped', [string]$Operation = 'Start', [string]$SlowRead, [string]$Tell)
     $key = "$registryRoot\" + [guid]::NewGuid().ToString('N')
     $script:controlPanel = "$key\ControlPanel"
     $script:serviceManager = "$key\ServicesManager"
@@ -110,6 +118,21 @@ function Invoke-Case {
         while ($null -eq (Get-ItemProperty -LiteralPath $script:controlPanel).PSObject.Properties['Ready']) {
             if ((Get-Date) -ge $ready) { throw 'The fake Control Program did not become ready.' }
             Start-Sleep -Milliseconds 100
+        }
+        if ($SlowRead) {
+            $slow = @{ Running = $null; Done = $false; Path = $(if ($SlowRead -eq 'Status') { $script:serviceManager } else { $script:controlPanel }) }
+            function Get-ItemProperty {
+                $value = Microsoft.PowerShell.Management\Get-ItemProperty @args
+                if ($null -eq $slow.Running) {
+                    if ($args -contains $script:serviceManager -and "$($value.$serviceId)" -like '*,Running') { $slow.Running = [System.Diagnostics.Stopwatch]::StartNew() }
+                }
+                elseif (-not $slow.Done -and $args -contains $slow.Path -and $slow.Running.Elapsed.TotalSeconds -ge 8.5) {
+                    $slow.Done = $true
+                    Set-ItemProperty -LiteralPath $script:controlPanel -Name 'Tell' -Value $Tell
+                    Start-Sleep -Milliseconds 2000
+                }
+                return $value
+            }
         }
         try { Use-ControlService -targets 'PredictiveDialler' -operation $Operation 6>$null | Out-Null }
         catch { $err = "$_" }
@@ -161,6 +184,12 @@ try {
 
     $r = Invoke-Case -Behaviour 'StallsAndRecovers'
     Check 'Control Program stalls and the service stays up: passes, one request' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
+
+    $r = Invoke-Case -Behaviour 'WhenTold' -SlowRead 'Status' -Tell 'Die'
+    Check 'Service stops while a status read is slow: the step fails, the late answer does not pass it' ("$($r.Error)" -like '*did not stay running*' -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'WhenTold' -SlowRead 'Heartbeat' -Tell 'Freeze'
+    Check 'Control Program hangs while a heartbeat read is slow: the step fails, the late answer does not pass it' ("$($r.Error)" -like '*Gave up waiting*' -and $r.Starts -eq 1) $r.Text
 
     $r = Invoke-Case -Status 'Running'
     Check 'Already Running: nothing requested' ($null -eq $r.Error -and $r.Starts -eq 0) $r.Text
