@@ -53,7 +53,10 @@
         requires. Legacy computes its path the same way, so a bad edit shows only at a restart.
         The registry Server value (32-bit view, the one PhUtil reads) ends with a backslash, since
         PhUtil appends etc\synthesys.inf to it as it is where legacy joins the parts, and the file
-        so named opens for reading and holds the same bytes as the INF this runbook edits.
+        so named opens for reading and holds the same bytes as the INF this runbook edits. The
+        server path itself is a folder that can be opened, with a Spool\CallLogger folder under it:
+        the worker creates its sub-folders there as it starts, so a file or an unavailable drive
+        stops it, and a folder with no spool would start it on an empty one.
       - An x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x with no prerelease suffix) is
         installed where the worker's apphost will look for it: DOTNET_ROOT_X64 or DOTNET_ROOT if
         set, else the x64 install location the installer registers under HKLM\SOFTWARE\dotnet\Setup,
@@ -1185,6 +1188,20 @@ else {
     $workerServerPath = $registryServer
     Write-Host "Registry Server ($registryServer) does not name this machine ($ServerName) exactly: the worker's server path is that UNC path."
 }
+# The server path must be a folder the worker can open, with the spool legacy has been reading under
+# it. The worker creates its sub-folders under <server path>\Spool\CallLogger as it starts
+# (StatisticsWorker), so a path naming a file or an unavailable drive or share stops it there, and a
+# folder with no spool under it would start it on a fresh, empty spool while the real one fills. When
+# the path is the registry Server value, it is the folder the worker's INF was just read from.
+$workerRoot = if ($workerServerPath -ceq $registryServer) { Split-Path -Parent (Split-Path -Parent $workerInf) } else { $workerServerPath }
+if (-not (Test-Path -LiteralPath $workerRoot -PathType Container)) {
+    throw "The new statistics worker's server path, $workerServerPath, is not a folder that can be opened from here (a file, or a drive or share that is not available). The worker creates Spool\CallLogger sub-folders under it as it starts, so it would fail to start, and the legacy CallLogger would do the same at its next start. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+}
+$workerSpool = Join-Path $workerRoot 'Spool\CallLogger'
+if (-not (Test-Path -LiteralPath $workerSpool -PathType Container)) {
+    throw "The new statistics worker's server path, $workerServerPath, has no Spool\CallLogger folder under it, so it is not where the legacy CallLogger has been reading. The worker would create a fresh, empty spool there and read Running while statistics and history pile up in the real one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+}
+Write-Host "The worker's spool will be $workerSpool."
 
 # 3. An x64 release .NET 10 runtime where the worker's apphost will look: DOTNET_ROOT_X64 or
 #    DOTNET_ROOT, the x64 install location the installer registers, then Program Files\dotnet. The

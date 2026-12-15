@@ -74,7 +74,11 @@ function New-Site {
     $id = [guid]::NewGuid().ToString('N')
     $dir = Join-Path ([System.IO.Path]::GetTempPath()) "calllogger-$id"
     New-Item -ItemType Directory -Path $dir | Out-Null
-    $inf = Join-Path $dir 'synthesys.inf'
+    # The site stands in for the server folder: etc\synthesys.inf and Spool\CallLogger under it, as
+    # on a tenant, so the worker's server path resolves to the site.
+    New-Item -ItemType Directory -Path (Join-Path $dir 'etc') | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $dir 'Spool\CallLogger') | Out-Null
+    $inf = Join-Path $dir 'etc\synthesys.inf'
     [System.IO.File]::WriteAllBytes($inf, $InfBytes)
     $dotnetDir = $dir
     if ($DotnetFolder) {
@@ -128,7 +132,7 @@ function Get-Requests($Site) {
 
 function Get-OtherFiles($Site) {
     # Names in the site folder other than the fixtures (staging or backup files left behind).
-    return @(Get-ChildItem -LiteralPath $Site.Dir -Force -File | Where-Object { $_.Name -notin @('synthesys.inf', 'dotnet.cmd', 'requests.log') } | ForEach-Object Name)
+    return @(Get-ChildItem -LiteralPath (Split-Path -Parent $Site.Inf) -Force -File | Where-Object { $_.Name -ne 'synthesys.inf' } | ForEach-Object Name)
 }
 
 function Start-FakeControlProgram {
@@ -468,10 +472,31 @@ foreach ($case in @(@{ Line = 'LocalServerPath='; Text = '*LocalServerPath*set b
     Check "Server path refused ($($case.Line)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
     Remove-Site $site
 }
-foreach ($case in @('LocalServerPath=C:\Synthesys\', 'LocalServerPath=\\TESTSRV\Synthesys\', ';LocalServerPath=')) {
-    $in = New-Inf @('TenantName=Contoso', $serverLine, $case) $callLoggerLines @($legacyLine)
-    $expected = New-Inf @('TenantName=Contoso', $serverLine, $case) $callLoggerLines @(";$legacyLine")
-    $site = New-Site $in
+# An absolute path must also be a folder that opens, with Spool\CallLogger under it (the site's own
+# folder is one); a file, an unavailable drive, an unreachable share or a folder with no spool is
+# refused. The INF is written after the site exists, since the path names the site.
+foreach ($case in @(@{ Path = { param($s) $s.Inf }; Text = '*not a folder that can be opened*' }, @{ Path = { param($s) 'Q:\NoSuchDrive\' }; Text = '*not a folder that can be opened*' }, @{ Path = { param($s) (Join-Path $s.Dir 'etc\') }; Text = '*no Spool\CallLogger folder under it*' })) {
+    $site = New-Site $typical
+    $path = & $case.Path $site
+    $in = New-Inf @('TenantName=Contoso', $serverLine, "LocalServerPath=$path") $callLoggerLines @($legacyLine)
+    [System.IO.File]::WriteAllBytes($site.Inf, $in)
+    $r = Invoke-Runbook $site
+    Check "Server path refused ($path): fails naming it" ($null -ne $r.Error -and "$($r.Error)" -like $case.Text -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "Server path refused ($path): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+$site = New-Site $typical
+Remove-Item -LiteralPath (Join-Path $site.Dir 'Spool\CallLogger') -Recurse -Force
+$r = Invoke-Runbook $site
+Check 'Registry Server folder without Spool\CallLogger: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*no Spool\CallLogger folder under it*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Remove-Site $site
+foreach ($case in @({ param($s) "LocalServerPath=$($s.Dir)\" }, { param($s) ';LocalServerPath=' })) {
+    $site = New-Site $typical
+    $line = & $case $site
+    $in = New-Inf @('TenantName=Contoso', $serverLine, $line) $callLoggerLines @($legacyLine)
+    $expected = New-Inf @('TenantName=Contoso', $serverLine, $line) $callLoggerLines @(";$legacyLine")
+    [System.IO.File]::WriteAllBytes($site.Inf, $in)
+    $case = $line
     $r = Invoke-Runbook $site
     Check "Server path accepted ($case): line commented out" ($null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $expected)) "$($r.Error)"
     Remove-Site $site
@@ -500,7 +525,7 @@ Check 'Registry Server without a trailing backslash: refused' ($null -ne $r.Erro
 Check 'Registry Server without a trailing backslash: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
 $site = New-Site $typical
-$r = Invoke-Runbook $site -Extra @{ WorkerInfPath = (Join-Path $site.Dir 'etc\synthesys.inf') }
+$r = Invoke-Runbook $site -Extra @{ WorkerInfPath = (Join-Path $site.Dir 'etc\missing.inf') }
 Check "Worker's INF missing: refused" ($null -ne $r.Error -and "$($r.Error)" -like '*could not be opened from here*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
 Check "Worker's INF missing: INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
 Remove-Site $site
