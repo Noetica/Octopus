@@ -208,6 +208,7 @@ function Assert-TargetStatus {
 
     # Read the record again by its id, the one thing that cannot collide with another service.
     $check = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
+    if ($null -eq $check) { throw "The Control Program no longer lists $($target.Name) ($($target.UUID))." }
 
     if ($check) {
         # Dump the check
@@ -225,6 +226,7 @@ function Assert-TargetStatusChanging {
 
     # Read the record again by its id, the one thing that cannot collide with another service.
     $check = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
+    if ($null -eq $check) { throw "The Control Program no longer lists $($target.Name) ($($target.UUID))." }
 
     if ($check) {
         # Dump the check
