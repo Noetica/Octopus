@@ -29,6 +29,7 @@ New-Item -ItemType Directory -Path $tempDir | Out-Null
 $previousTentacleHome = $env:TentacleHome
 $env:TentacleHome = $tempDir
 $serviceId = '6f1c2b3a-1111-4111-8111-000000000001'
+$siblingId = '6f1c2b3a-2222-4222-8222-000000000002'
 
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'Scripts\utils\control-service.ps1') 6>$null
 # Shorter than a deploy's, so the failing cases finish quickly.
@@ -52,7 +53,10 @@ function Start-FakeControlProgram {
     param([string]$Behaviour, [string]$Control, [string]$Services, [string]$Log)
     Start-Job -ArgumentList $Behaviour, $Control, $Services, $Log, $serviceId -ScriptBlock {
         param($behaviour, $control, $services, $log, $id)
-        function Set-Status($status) { Set-ItemProperty -LiteralPath $services -Name $id -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$status" }
+        function Set-Status($status) {
+            $current = (Get-ItemProperty -LiteralPath $services -Name $id).$id
+            Set-ItemProperty -LiteralPath $services -Name $id -Value (($current.Split(',')[0..3] + @($status)) -join ',')
+        }
         $startedAt = $null; $killed = $false; $tick = 0; $stalled = $false; $told = $null
         if ($behaviour -like 'StartedElsewhere*') { $startedAt = Get-Date }
         $until = (Get-Date).AddSeconds(90)
@@ -103,13 +107,19 @@ function Invoke-Case {
     # Runs one start or stop and returns the error (or $null), the requests taken and the last status.
     # -SlowRead Status or Heartbeat: 8.5 s after the service first reads Running, one read of that key takes
     # its value, tells the fake -Tell, and only returns 2 s later.
-    param([string]$Behaviour = 'Normal', [string]$Status = 'Stopped', [string]$Operation = 'Start', [string]$SlowRead, [string]$Tell)
+    # -RecordName: the service name in the target's record (its executable stays StartPredictiveDialler.bat,
+    # so a registration made under another name is still the target). -Extra: more records, id -> value.
+    param([string]$Behaviour = 'Normal', [string]$Status = 'Stopped', [string]$Operation = 'Start', [string]$SlowRead, [string]$Tell, [string]$RecordName = 'PredictiveDialler', [hashtable]$Extra = @{})
     $key = "$registryRoot\" + [guid]::NewGuid().ToString('N')
     $script:controlPanel = "$key\ControlPanel"
     $script:serviceManager = "$key\ServicesManager"
     New-Item -Path $script:controlPanel -Force | Out-Null
     New-Item -Path $script:serviceManager -Force | Out-Null
-    New-ItemProperty -LiteralPath $script:serviceManager -Name $serviceId -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$Status" | Out-Null
+    New-ItemProperty -LiteralPath $script:serviceManager -Name $serviceId -Value "$RecordName,Dialler,StartPredictiveDialler.bat,30,$Status" | Out-Null
+    foreach ($extraId in $Extra.Keys) { New-ItemProperty -LiteralPath $script:serviceManager -Name $extraId -Value $Extra[$extraId] | Out-Null }
+    # A second service whose description mentions the target's name. The helper selects a service by
+    # its name, the first field, so this one must never be started or stopped on the target's behalf.
+    New-ItemProperty -LiteralPath $script:serviceManager -Name $siblingId -Value 'HistoryLogger,History from PredictiveDialler,HistoryLogger.exe,40,Running' | Out-Null
     $log = Join-Path $tempDir ([guid]::NewGuid().ToString('N') + '.log')
     $job = Start-FakeControlProgram $Behaviour $script:controlPanel $script:serviceManager $log
     $err = $null
@@ -145,6 +155,7 @@ function Invoke-Case {
         Error = $err; Status = $value.Split(',')[-1]
         Starts = @($requests | Where-Object { $_ -eq "Start:$serviceId" }).Count
         Stops = @($requests | Where-Object { $_ -eq "Stop:$serviceId" }).Count
+        SiblingRequests = @($requests | Where-Object { $_ -like "*:$siblingId" }).Count
         Text = "error: $err; requests: $($requests -join ' | '); status: $($value.Split(',')[-1])"
     }
 }
@@ -154,6 +165,7 @@ try {
 
     $r = Invoke-Case
     Check 'Start: one request, finishes Running' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
+    Check 'Start: a service whose description names the target is left alone' ($r.SiblingRequests -eq 0) $r.Text
 
     $r = Invoke-Case -Behaviour 'SlowStatus'
     Check 'Status still reads Stopped after the start: no second request, finishes Running' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
@@ -199,6 +211,17 @@ try {
 
     $r = Invoke-Case -Status 'Running' -Operation 'Stop'
     Check 'Stop: finishes Stopped' ($null -eq $r.Error -and $r.Stops -ge 1 -and $r.Status -eq 'Stopped') $r.Text
+    Check 'Stop: a service whose description names the target is left alone' ($r.SiblingRequests -eq 0) $r.Text
+
+    # A registration made under another name is still the target, through its Start<name>.bat executable.
+    $r = Invoke-Case -Status 'Running' -Operation 'Stop' -RecordName 'Reports'
+    Check 'Stop: a service registered under another name is found by its Start<name>.bat and stopped' ($null -eq $r.Error -and $r.Stops -ge 1 -and $r.Status -eq 'Stopped' -and $r.SiblingRequests -eq 0) $r.Text
+    # A padded service name is still the target.
+    $r = Invoke-Case -Status 'Running' -Operation 'Stop' -RecordName ' PredictiveDialler '
+    Check 'Stop: a padded service name is found and stopped' ($null -eq $r.Error -and $r.Stops -ge 1 -and $r.Status -eq 'Stopped') $r.Text
+    # Two records for one name (one by name, one by executable) is an ambiguity the step fails on, not two requests.
+    $r = Invoke-Case -Status 'Running' -Operation 'Stop' -RecordName 'Reports' -Extra @{ '6f1c2b3a-3333-4333-8333-000000000003' = 'PredictiveDialler,Dialler,PredictiveDialler.exe,30,Running' }
+    Check 'Stop: two services for one name: the step fails naming both, nothing requested' ("$($r.Error)" -like '*more than one service*' -and $r.Stops -eq 0 -and $r.SiblingRequests -eq 0) $r.Text
 }
 finally {
     $env:TentacleHome = $previousTentacleHome
