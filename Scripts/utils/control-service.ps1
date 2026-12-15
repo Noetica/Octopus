@@ -39,7 +39,8 @@ function Resolve-Targets {
         $matched = foreach ($target in $targets) {
             # A service is selected by its name, the first field of its record, never by text elsewhere in
             # the record: a description that mentions another service's name must not select it.
-            $items = $values | Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target }
+            $name = $target.Trim()
+            $items = $values | Where-Object { $name -and ([string]$_.Value).Split(',')[0].Trim() -eq $name }
             foreach ($item in $items) {
                 $props = $item.Value.Split(',')
                 if ($props.Count -eq 5) {
