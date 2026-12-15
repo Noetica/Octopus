@@ -490,6 +490,21 @@ Remove-Item -LiteralPath (Join-Path $site.Dir 'Spool\CallLogger') -Recurse -Forc
 $r = Invoke-Runbook $site
 Check 'Registry Server folder without Spool\CallLogger: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*no Spool\CallLogger folder under it*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
 Remove-Site $site
+# Another installation with a spool of its own: no etc\synthesys.inf under it, or one that differs
+# from the INF being edited. Both refused; the site's own folder is accepted.
+foreach ($case in @(@{ Label = 'no INF'; Inf = $null; Text = '*no readable etc\synthesys.inf*' }, @{ Label = 'different INF'; Inf = $typicalAfter; Text = '*is another installation*' })) {
+    $site = New-Site $typical
+    $other = Join-Path $site.Dir 'other'
+    New-Item -ItemType Directory -Path (Join-Path $other 'Spool\CallLogger') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $other 'etc') -Force | Out-Null
+    if ($null -ne $case.Inf) { [System.IO.File]::WriteAllBytes((Join-Path $other 'etc\synthesys.inf'), $case.Inf) }
+    $in = New-Inf @('TenantName=Contoso', $serverLine, "LocalServerPath=$other\") $callLoggerLines @($legacyLine)
+    [System.IO.File]::WriteAllBytes($site.Inf, $in)
+    $r = Invoke-Runbook $site
+    Check "Server path is another installation ($($case.Label)): refused" ($null -ne $r.Error -and "$($r.Error)" -like $case.Text -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "Server path is another installation ($($case.Label)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
 foreach ($case in @({ param($s) "LocalServerPath=$($s.Dir)\" }, { param($s) ';LocalServerPath=' })) {
     $site = New-Site $typical
     $line = & $case $site

@@ -56,7 +56,8 @@
         so named opens for reading and holds the same bytes as the INF this runbook edits. The
         server path itself is a folder that can be opened, with a Spool\CallLogger folder under it:
         the worker creates its sub-folders there as it starts, so a file or an unavailable drive
-        stops it, and a folder with no spool would start it on an empty one.
+        stops it, and a folder with no spool would start it on an empty one. Its etc\synthesys.inf
+        is the INF being edited, so it is this installation and not another with a spool of its own.
       - An x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x with no prerelease suffix) is
         installed where the worker's apphost will look for it: DOTNET_ROOT_X64 or DOTNET_ROOT if
         set, else the x64 install location the installer registers under HKLM\SOFTWARE\dotnet\Setup,
@@ -1200,6 +1201,17 @@ if (-not (Test-Path -LiteralPath $workerRoot -PathType Container)) {
 $workerSpool = Join-Path $workerRoot 'Spool\CallLogger'
 if (-not (Test-Path -LiteralPath $workerSpool -PathType Container)) {
     throw "The new statistics worker's server path, $workerServerPath, has no Spool\CallLogger folder under it, so it is not where the legacy CallLogger has been reading. The worker would create a fresh, empty spool there and read Running while statistics and history pile up in the real one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+}
+# And it must be this installation, not another one with a spool of its own: its etc\synthesys.inf
+# must be the INF being edited (the same bytes). Two byte-identical installations cannot be told
+# apart without writing into the spool, which a preflight does not do.
+$rootInf = Join-Path $workerRoot 'etc\synthesys.inf'
+try { $rootInfBytes = [System.IO.File]::ReadAllBytes($rootInf) }
+catch {
+    throw "The new statistics worker's server path, $workerServerPath, has a Spool\CallLogger folder but no readable etc\synthesys.inf ($rootInf): it is not this installation, so the worker would run on another spool while statistics and history pile up in the real one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+}
+if ([Convert]::ToBase64String($rootInfBytes) -cne [Convert]::ToBase64String($fileBytes)) {
+    throw "The new statistics worker's server path, $workerServerPath, is another installation: its etc\synthesys.inf differs from the INF this runbook is editing ($infFile). The worker would run on that installation's spool while statistics and history pile up in this one. Correct [System] LocalServerPath in $infFile (or comment it out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
 }
 Write-Host "The worker's spool will be $workerSpool."
 
