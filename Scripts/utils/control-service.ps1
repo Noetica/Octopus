@@ -72,10 +72,11 @@ function Start-Target {
     $idleHeartbeat = $null
     $runningSince = $null
     $status = $target.Status
-    $deadline = (Get-Date).AddSeconds($script:startTimeoutSeconds)
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $deadline = [TimeSpan]::FromSeconds($script:startTimeoutSeconds)
 
     while ($true) {
-        if ((Get-Date) -ge $deadline) {
+        if ($timer.Elapsed -ge $deadline) {
             $sent = if ($requested) { 'A start was requested once' } else { 'No start was requested' }
             throw "Gave up waiting for $($target.Name) to start and stay running; it last read '$status'. $sent. Check the Control Program is running and the service's own log, then start it by hand."
         }
@@ -102,13 +103,13 @@ function Start-Target {
 
         if ($status -eq 'Running') {
             if ($null -eq $runningSince) {
-                $runningSince = Get-Date
+                $runningSince = $timer.Elapsed
                 # TOD advances every second, but service status only refreshes every 3 seconds.
                 # Allow a full refresh interval for a stop just before the end of the check.
-                $confirmAfter = $runningSince.AddSeconds($script:settleSeconds + 3)
-                $deadline = $confirmAfter.AddSeconds($script:startTimeoutSeconds)
+                $confirmAfter = $runningSince + [TimeSpan]::FromSeconds($script:settleSeconds + 3)
+                $deadline = $confirmAfter + [TimeSpan]::FromSeconds($script:startTimeoutSeconds)
             }
-            if ((Get-Date) -ge $confirmAfter) {
+            if ($timer.Elapsed -ge $confirmAfter) {
                 $script:logger.Log('Info', "$($target.Name) is Running.")
                 return
             }
@@ -121,7 +122,7 @@ function Start-Target {
             $script:logger.Log('Info', "Request added: Start:$($target.UUID) ($($target.Name))")
             $requested = $true
             $idleHeartbeat = $null
-            $deadline = (Get-Date).AddSeconds($script:startTimeoutSeconds)
+            $deadline = $timer.Elapsed + [TimeSpan]::FromSeconds($script:startTimeoutSeconds)
         }
     }
 }

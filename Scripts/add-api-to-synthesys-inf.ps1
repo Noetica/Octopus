@@ -731,11 +731,12 @@ function Confirm-StaysRunning {
     # Every reading needs a new TOD first: if the Control Program hangs, the last status stays listed
     # but proves nothing.
     Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
-    $settled = (Get-Date).AddSeconds($SettleSeconds)
+    $confirmationSeconds = $SettleSeconds
     # TOD advances every second, but service status only refreshes every 3 seconds.
     # Allow a full refresh interval for a stop just before the end of the check.
-    if ($SettleSeconds -gt 0) { $settled = $settled.AddSeconds(3) }
-    $deadline = $settled.AddSeconds($StartTimeoutSeconds)
+    if ($SettleSeconds -gt 0) { $confirmationSeconds += 3 }
+    $settleTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    $deadline = (Get-Date).AddSeconds($confirmationSeconds + $StartTimeoutSeconds)
     while ($true) {
         if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
             throw "$PackageName read Running, but the Control Program then wrote no further TOD heartbeat, so whether it stayed running is unknown. $infState Check that the Control Program and $PackageName are running."
@@ -744,7 +745,7 @@ function Confirm-StaysRunning {
         if (-not [string]::Equals($current, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
             throw "$PackageName started but did not stay running: it now reads '$current'. $infState Check the service's own log, then start it by hand in the Control Program."
         }
-        if ((Get-Date) -ge $settled) { break }
+        if ($settleTimer.Elapsed.TotalSeconds -ge $confirmationSeconds) { break }
     }
     Write-Host "## $PackageName is Running."
 }
