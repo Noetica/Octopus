@@ -4,6 +4,9 @@ $script:scriptPath = $PSScriptRoot
 $script:controlPanel = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ControlPanel'
 $script:serviceManager = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ServicesManager'
 $script:logger = File-Logger 
+# How long a service may take to read Running after its start request, and how long it must then stay Running.
+$script:startTimeoutSeconds = 120
+$script:settleSeconds = 10
 
 <#
     -- Usage examples --
@@ -58,10 +61,79 @@ function Resolve-Targets {
 
  
 
+# Starts one service with a single request (ENG-1268). The Control Program closes a service before it
+# starts it, so a second Start stops one that has just come up; the status can lag behind the first.
+function Start-Target {
+    param (
+        [Parameter(Mandatory = $true)] [PSCustomObject]$target
+    )
+
+    $requested = $false
+    $idleHeartbeat = $null
+    $runningSince = $null
+    $status = $target.Status
+    $deadline = (Get-Date).AddSeconds($script:startTimeoutSeconds)
+
+    while ($true) {
+        if ((Get-Date) -ge $deadline) {
+            $sent = if ($requested) { 'A start was requested once' } else { 'No start was requested' }
+            throw "Gave up waiting for $($target.Name) to start and stay running; it last read '$status'. $sent. Check the Control Program is running and the service's own log, then start it by hand."
+        }
+        Start-Sleep -Milliseconds 500
+
+        # The Control Program removes a request before acting on it and writes TOD after every check,
+        # so the status is only read once TOD has changed with no request waiting.
+        $control = (Get-ItemProperty -Path $script:controlPanel).PSObject.Properties
+        if ($null -ne $control['Request']) {
+            $idleHeartbeat = $null
+            continue
+        }
+        if ($null -eq $control['TOD']) {
+            throw "The Control Program writes no heartbeat (TOD), so $($target.Name) cannot be started safely. Check the Control Program is running."
+        }
+        if ($null -eq $idleHeartbeat) { $idleHeartbeat = $control['TOD'].Value }
+        if ($control['TOD'].Value -eq $idleHeartbeat) { continue }
+
+        $entry = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
+        if ($null -eq $entry) { throw "The Control Program no longer lists $($target.Name) ($($target.UUID))." }
+        $status = ([string]$entry.Value).Split(',')[-1].Trim()
+
+        if ($status -eq 'Running') {
+            if (-not $requested) {
+                $script:logger.Log('Info', "$($target.Name) is already Running.")
+                return
+            }
+            if ($null -eq $runningSince) {
+                $runningSince = Get-Date
+                $deadline = $runningSince.AddSeconds($script:settleSeconds + 30)
+            }
+            if ((Get-Date) -ge $runningSince.AddSeconds($script:settleSeconds)) {
+                $script:logger.Log('Info', "$($target.Name) is Running.")
+                return
+            }
+        }
+        elseif ($null -ne $runningSince) {
+            throw "$($target.Name) started but did not stay running: it now reads '$status'. Check the service's own log, then start it by hand."
+        }
+        elseif (-not $requested -and $status -notin 'Starting', 'Stopping') {
+            New-ItemProperty -Path $script:controlPanel -Name 'Request' -Value "Start:$($target.UUID)" -Force | Out-Null
+            $script:logger.Log('Info', "Request added: Start:$($target.UUID) ($($target.Name))")
+            $requested = $true
+            $idleHeartbeat = $null
+            $deadline = (Get-Date).AddSeconds($script:startTimeoutSeconds)
+        }
+    }
+}
+
 function Update-TargetStatus {
     param (
         [Parameter(Mandatory = $true)] [PSCustomObject[]]$targets
     )
+
+    if ($operation -eq 'Start') {
+        foreach ($target in $targets) { Start-Target -target $target }
+        return
+    }
 
     $timeoutSeconds = 30
     $checkInterval = 3

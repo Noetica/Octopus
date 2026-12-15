@@ -8,7 +8,7 @@
     adds Start<Package>.bat,<Package>,<Package>,30 to [System Services] unless an active line for
     Start<Package>.bat is already there, asks the Control Program to reload its service list, waits
     until the reload has finished and the Control Program lists exactly one entry for
-    Start<Package>.bat, then starts that entry by its id and waits until it reads Running.
+    Start<Package>.bat, then starts that entry by its id and waits until it reads Running and stays so.
 
     The INF is changed the same way as Write-OctopusVariablesToInf.ps1 changes it (DEF-323): it is
     read as bytes, the one line is inserted after the section's last non-blank line with that line's
@@ -51,6 +51,7 @@
         Running within -StartTimeoutSeconds of the start request. An entry that reads Starting is
         left to finish and never started over, because the Control Program stops a service before
         it starts it; the start request goes only to an entry that reads Stopped.
+      - the entry stops reading Running within -SettleSeconds of first reading it (ENG-1268).
     Earlier versions printed a warning in most of those cases and went on to reload and start, so a
     deploy could finish green with no service registered, and started by name through a resolver
     that matched the name anywhere in any entry.
@@ -76,6 +77,10 @@
 .PARAMETER StartTimeoutSeconds
     How long to wait for the start request to be taken and the entry to read Running. Defaults to
     120; the Control Program reports Starting for up to 180 seconds after a start.
+
+.PARAMETER SettleSeconds
+    How long the entry must keep reading Running after the start before the step succeeds. Defaults
+    to 10; the Control Program refreshes the status it lists every 3 seconds.
 
 .EXAMPLE
     .\add-api-to-synthesys-inf.ps1
@@ -103,7 +108,11 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 900)]
-    [int]$StartTimeoutSeconds = 120
+    [int]$StartTimeoutSeconds = 120,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 300)]
+    [int]$SettleSeconds = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -774,5 +783,14 @@ while ($true) {
         throw "$PackageName reads '$lastStatus' $StartTimeoutSeconds seconds after the start request, not Running. $infState Check the service's own log, then start it by hand in the Control Program."
     }
     Start-Sleep -Milliseconds 1000
+}
+Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
+$deadline = (Get-Date).AddSeconds($SettleSeconds)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 1000
+    $lastStatus = Get-EntryStatus $entry.Id
+    if (-not [string]::Equals($lastStatus, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$PackageName started but did not stay running: it now reads '$lastStatus'. $infState Check the service's own log, then start it by hand in the Control Program."
+    }
 }
 Write-Host "## $PackageName is Running."

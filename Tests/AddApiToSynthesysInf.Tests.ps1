@@ -129,6 +129,7 @@ function Start-FakeControlProgram {
     # SlowRefreshDropsAll: takes the reload, waits 1.5 s (the refresh running), then drops every
     # entry, the way a line the Control Program could not read disappears on refresh.
     # StartIgnored: takes the start, leaves the status.  StartStuck: sets Starting.
+    # StartThenStops: the entry reads Running, then Stopped 1.5 s later.
     # StartingSettlesRunning / StartingSettlesStopped: as Normal, and 1.5 s after the reload every
     # entry that reads Starting settles at Running or Stopped, as a worker coming up (or failing)
     # on its own would.  QueuedStart: as Normal, but right after the reload someone else queues
@@ -200,6 +201,9 @@ function Start-FakeControlProgram {
                     if ($value.EndsWith(',Starting')) { Set-ItemProperty -LiteralPath $services -Name $property.Name -Value ($value.Substring(0, $value.LastIndexOf(',') + 1) + $settled) }
                 }
             }
+            if ($behaviour -eq 'StartThenStops' -and $null -ne $ranAt -and ((Get-Date) - $ranAt).TotalMilliseconds -gt 1500) {
+                Set-ItemProperty -LiteralPath $services -Name $ranId -Value ((Get-ItemProperty -LiteralPath $services).$ranId -replace ',Running$', ',Stopped')
+            }
             $item = Get-ItemProperty -LiteralPath $control -Name 'Request' -ErrorAction SilentlyContinue
             if ($null -ne $item) {
                 $request = [string]$item.Request
@@ -248,6 +252,7 @@ function Start-FakeControlProgram {
                             $cut = $value.LastIndexOf(',')
                             $status = if ($behaviour -eq 'StartStuck' -or $behaviour -eq 'QueuedStart') { 'Starting' } else { 'Running' }
                             Set-ItemProperty -LiteralPath $services -Name $id -Value ($value.Substring(0, $cut + 1) + $status)
+                            $ranAt = Get-Date; $ranId = $id
                         }
                     }
                     if ($request -eq 'ReloadServices' -and $behaviour -eq 'QueuedStart') {
@@ -274,7 +279,7 @@ function Start-FakeControlProgram {
 function Invoke-Script {
     # Runs the script on $Site with a fake Control Program (unless -NoControlProgram). Returns the
     # error, or $null on success, and the INF's bytes afterwards.
-    param($Site, [string]$Behaviour = 'Normal', [switch]$UseOctopusVariables, [string]$Package = $script:package, [int]$Timeout = 5, [int]$StartTimeout = 4, [switch]$NoControlProgram)
+    param($Site, [string]$Behaviour = 'Normal', [switch]$UseOctopusVariables, [string]$Package = $script:package, [int]$Timeout = 5, [int]$StartTimeout = 4, [int]$Settle = 0, [switch]$NoControlProgram)
     $job = $null
     if (-not $NoControlProgram) {
         $job = Start-FakeControlProgram $Site $Behaviour
@@ -293,10 +298,10 @@ function Invoke-Script {
     try {
         if ($UseOctopusVariables) {
             $OctopusParameters = @{ 'Synthesys.Inf' = $Site.Inf; 'Octopus.Action[Deploy latest package].Package.PackageId' = $Package }
-            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -ReloadTimeoutSeconds $Timeout -StartTimeoutSeconds $StartTimeout 6>$null | Out-Null
+            & $scriptPath -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -ReloadTimeoutSeconds $Timeout -StartTimeoutSeconds $StartTimeout -SettleSeconds $Settle 6>$null | Out-Null
         }
         else {
-            & $scriptPath -InfPath $Site.Inf -PackageName $Package -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -ReloadTimeoutSeconds $Timeout -StartTimeoutSeconds $StartTimeout 6>$null | Out-Null
+            & $scriptPath -InfPath $Site.Inf -PackageName $Package -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -ReloadTimeoutSeconds $Timeout -StartTimeoutSeconds $StartTimeout -SettleSeconds $Settle 6>$null | Out-Null
         }
     }
     catch { $err = $_ }
@@ -594,6 +599,10 @@ $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'StartIgnored'
 $requests = @(Get-Requests $site)
 Check 'Start ignored: fails naming Stopped, start was requested by id' ("$($r.Error)" -like "*reads 'Stopped'*" -and $requests.Count -eq 2 -and $requests[1] -like 'Start:*') (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $in
+$r = Invoke-Script $site -Behaviour 'StartThenStops' -Settle 5
+Check 'Service stops just after reading Running: fails, one start' ("$($r.Error)" -like '*did not stay running*' -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
 Remove-Site $site
 $site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'StartStuck'

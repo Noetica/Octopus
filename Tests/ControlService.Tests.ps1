@@ -1,0 +1,156 @@
+<#
+.SYNOPSIS
+    Tests for starting and stopping a service with Scripts\utils\control-service.ps1 (ENG-1268).
+
+.DESCRIPTION
+    Runs the helper against a fake Control Program on registry keys under HKCU, never the live HKLM
+    keys. The fake follows the archived Control Program (SynthesysCoreServices in LegacyTFS): it
+    deletes the Request value and then acts on it, writes TOD after every check, and a Start closes
+    the service first if it is already up.
+
+        powershell -NoProfile -File .\Tests\ControlService.Tests.ps1
+        pwsh       -NoProfile -File .\Tests\ControlService.Tests.ps1
+
+    Exits 0 when every case passes, 1 otherwise.
+#>
+
+$ErrorActionPreference = 'Stop'
+$script:passes = 0
+$script:failures = 0
+function Check([string]$Name, [bool]$Condition, [string]$Detail) {
+    if ($Condition) { $script:passes++; Write-Host "PASS  $Name" -ForegroundColor Green }
+    else { $script:failures++; Write-Host "FAIL  $Name" -ForegroundColor Red; Write-Host "      $Detail" }
+}
+
+$run = [guid]::NewGuid().ToString('N')
+$registryRoot = "HKCU:\Software\NoeticaTests\ControlService\$run"
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "controlservice-$run"
+New-Item -ItemType Directory -Path $tempDir | Out-Null
+$previousTentacleHome = $env:TentacleHome
+$env:TentacleHome = $tempDir
+$serviceId = '6f1c2b3a-1111-4111-8111-000000000001'
+
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Scripts\utils\control-service.ps1') 6>$null
+# Shorter than a deploy's, so the failing cases finish quickly.
+$script:startTimeoutSeconds = 8
+$script:settleSeconds = 4
+
+function Start-FakeControlProgram {
+    # Normal: a started service reads Starting, then Running 1.5 s later.
+    # SlowStatus: it keeps reading Stopped for 4.5 s after the start, then Running.
+    # DiesAfterStart: it reads Running, then Stopped 2 s later.
+    # StartStuck: it stays at Starting.  StartIgnored: it stays at Stopped.
+    # NoHeartbeat: TOD is never written.  SlotBlocked: as Normal, then a request nobody takes arrives
+    # once the service reads Running.
+    # In every case a second Start while the service is up, or coming up, leaves it Stopped for good.
+    param([string]$Behaviour, [string]$Control, [string]$Services, [string]$Log)
+    Start-Job -ArgumentList $Behaviour, $Control, $Services, $Log, $serviceId -ScriptBlock {
+        param($behaviour, $control, $services, $log, $id)
+        function Set-Status($status) { Set-ItemProperty -LiteralPath $services -Name $id -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$status" }
+        $startedAt = $null; $killed = $false; $tick = 0
+        $until = (Get-Date).AddSeconds(90)
+        while ((Get-Date) -lt $until) {
+            if ($null -ne $startedAt -and -not $killed) {
+                $age = ((Get-Date) - $startedAt).TotalSeconds
+                if ($behaviour -eq 'Normal' -and $age -ge 1.5) { Set-Status 'Running' }
+                if ($behaviour -eq 'SlotBlocked' -and $age -ge 1.5) {
+                    Set-Status 'Running'
+                    Set-ItemProperty -LiteralPath $control -Name 'Request' -Value 'ReloadServices'
+                    Start-Sleep -Seconds 60
+                }
+                if ($behaviour -eq 'SlowStatus' -and $age -ge 4.5) { Set-Status 'Running' }
+                if ($behaviour -eq 'DiesAfterStart') { if ($age -ge 2) { Set-Status 'Stopped' } else { Set-Status 'Running' } }
+            }
+            $item = Get-ItemProperty -LiteralPath $control -Name 'Request' -ErrorAction SilentlyContinue
+            if ($null -ne $item) {
+                Remove-ItemProperty -LiteralPath $control -Name 'Request'
+                Add-Content -LiteralPath $log -Value $item.Request -Encoding Ascii
+                if ($item.Request -eq "Stop:$id") { Set-Status 'Stopped' }
+                elseif ($item.Request -eq "Start:$id") {
+                    if ($null -ne $startedAt) { $killed = $true; Set-Status 'Stopped' }
+                    else {
+                        $startedAt = Get-Date
+                        if ($behaviour -notin 'SlowStatus', 'StartIgnored') { Set-Status 'Starting' }
+                    }
+                }
+            }
+            if ($behaviour -ne 'NoHeartbeat') { $tick++; Set-ItemProperty -LiteralPath $control -Name 'TOD' -Value "$tick" }
+            Set-ItemProperty -LiteralPath $control -Name 'Ready' -Value '1'
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
+function Invoke-Case {
+    # Runs one start or stop and returns the error (or $null), the requests taken and the last status.
+    param([string]$Behaviour = 'Normal', [string]$Status = 'Stopped', [string]$Operation = 'Start')
+    $key = "$registryRoot\" + [guid]::NewGuid().ToString('N')
+    $script:controlPanel = "$key\ControlPanel"
+    $script:serviceManager = "$key\ServicesManager"
+    New-Item -Path $script:controlPanel -Force | Out-Null
+    New-Item -Path $script:serviceManager -Force | Out-Null
+    New-ItemProperty -LiteralPath $script:serviceManager -Name $serviceId -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$Status" | Out-Null
+    $log = Join-Path $tempDir ([guid]::NewGuid().ToString('N') + '.log')
+    $job = Start-FakeControlProgram $Behaviour $script:controlPanel $script:serviceManager $log
+    $err = $null
+    try {
+        $ready = (Get-Date).AddSeconds(20)
+        while ($null -eq (Get-ItemProperty -LiteralPath $script:controlPanel).PSObject.Properties['Ready']) {
+            if ((Get-Date) -ge $ready) { throw 'The fake Control Program did not become ready.' }
+            Start-Sleep -Milliseconds 100
+        }
+        try { Use-ControlService -targets 'PredictiveDialler' -operation $Operation 6>$null | Out-Null }
+        catch { $err = "$_" }
+        Start-Sleep -Milliseconds 500
+    }
+    finally { Stop-Job $job; Remove-Job $job -Force }
+    $requests = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log) } else { @() }
+    $value = (Get-ItemProperty -LiteralPath $script:serviceManager).$serviceId
+    [PSCustomObject]@{
+        Error = $err; Status = $value.Split(',')[-1]
+        Starts = @($requests | Where-Object { $_ -eq "Start:$serviceId" }).Count
+        Stops = @($requests | Where-Object { $_ -eq "Stop:$serviceId" }).Count
+        Text = "error: $err; requests: $($requests -join ' | '); status: $($value.Split(',')[-1])"
+    }
+}
+
+try {
+    Write-Host "control-service.ps1 tests under PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+
+    $r = Invoke-Case
+    Check 'Start: one request, finishes Running' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
+
+    $r = Invoke-Case -Behaviour 'SlowStatus'
+    Check 'Status still reads Stopped after the start: no second request, finishes Running' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
+
+    $r = Invoke-Case -Behaviour 'DiesAfterStart'
+    Check 'Service stops just after reading Running: the step fails, no second request' ("$($r.Error)" -like '*did not stay running*' -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'StartIgnored'
+    Check 'Never leaves Stopped: the step fails naming the status, one request' ("$($r.Error)" -like "*'Stopped'*" -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'StartStuck'
+    Check 'Stuck in Starting: the step fails naming the status, one request' ("$($r.Error)" -like "*'Starting'*" -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'SlotBlocked'
+    Check 'Another request gets stuck after the start: the step gives up instead of hanging' ("$($r.Error)" -like '*Gave up waiting*' -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Status 'Running'
+    Check 'Already Running: nothing requested' ($null -eq $r.Error -and $r.Starts -eq 0) $r.Text
+
+    $r = Invoke-Case -Behaviour 'NoHeartbeat'
+    Check 'No Control Program heartbeat: the step fails, nothing requested' ("$($r.Error)" -like '*heartbeat*' -and $r.Starts -eq 0) $r.Text
+
+    $r = Invoke-Case -Status 'Running' -Operation 'Stop'
+    Check 'Stop: finishes Stopped' ($null -eq $r.Error -and $r.Stops -ge 1 -and $r.Status -eq 'Stopped') $r.Text
+}
+finally {
+    $env:TentacleHome = $previousTentacleHome
+    Remove-Item -Path $registryRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host ''
+Write-Host "$script:passes passed, $script:failures failed"
+if ($script:failures -gt 0) { exit 1 }
+exit 0
