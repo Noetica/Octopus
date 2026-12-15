@@ -130,6 +130,8 @@ function Start-FakeControlProgram {
     # entry, the way a line the Control Program could not read disappears on refresh.
     # StartIgnored: takes the start, leaves the status.  StartStuck: sets Starting.
     # StartThenStops: the entry reads Running, then Stopped 1.5 s later.
+    # StartingElsewhereStops: an entry that reads Starting settles at Running, then Stopped 2 s later.
+    # FreezesAfterStart: as Normal, but no TOD or status change from 1 s after the start.
     # StartingSettlesRunning / StartingSettlesStopped: as Normal, and 1.5 s after the reload every
     # entry that reads Starting settles at Running or Stopped, as a worker coming up (or failing)
     # on its own would.  QueuedStart: as Normal, but right after the reload someone else queues
@@ -199,6 +201,14 @@ function Start-FakeControlProgram {
                     if ($property.Name -like 'PS*') { continue }
                     $value = [string]$property.Value
                     if ($value.EndsWith(',Starting')) { Set-ItemProperty -LiteralPath $services -Name $property.Name -Value ($value.Substring(0, $value.LastIndexOf(',') + 1) + $settled) }
+                }
+            }
+            if ($behaviour -eq 'FreezesAfterStart' -and $null -ne $ranAt -and ((Get-Date) - $ranAt).TotalMilliseconds -gt 1000) { Start-Sleep -Seconds 60 }
+            if ($behaviour -eq 'StartingElsewhereStops' -and $null -ne $reloadAt) {
+                $age = ((Get-Date) - $reloadAt).TotalMilliseconds
+                $from, $to = if ($age -gt 3500) { ',Running$', ',Stopped' } elseif ($age -gt 1500) { ',Starting$', ',Running' } else { '^$', '' }
+                foreach ($property in (Get-ItemProperty -LiteralPath $services).PSObject.Properties) {
+                    if ($property.Name -notlike 'PS*' -and $property.Value -like '*StartCallLogger.bat*' -and $property.Value -match $from) { Set-ItemProperty -LiteralPath $services -Name $property.Name -Value ($property.Value -replace $from, $to) }
                 }
             }
             if ($behaviour -eq 'StartThenStops' -and $null -ne $ranAt -and ((Get-Date) - $ranAt).TotalMilliseconds -gt 1500) {
@@ -605,6 +615,10 @@ $r = Invoke-Script $site -Behaviour 'StartThenStops' -Settle 5
 Check 'Service stops just after reading Running: fails, one start' ("$($r.Error)" -like '*did not stay running*' -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
 Remove-Site $site
 $site = New-Site $in
+$r = Invoke-Script $site -Behaviour 'FreezesAfterStart' -Settle 3
+Check 'Control Program hangs after the entry reads Running: fails, one start' ("$($r.Error)" -like '*heartbeat*' -and @(Get-Requests $site | Where-Object { $_ -like 'Start:*' }).Count -eq 1) (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $in
 $r = Invoke-Script $site -Behaviour 'StartStuck'
 Check 'Start stuck in Starting: fails naming Starting' ("$($r.Error)" -like "*reads 'Starting'*") (Format-Result $site $r)
 Remove-Site $site
@@ -615,6 +629,10 @@ Remove-Site $site
 $site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
 $r = Invoke-Script $site -Behaviour 'StartingSettlesRunning'
 Check 'Starting entry settles at Running: no start requested' ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq 'ReloadServices' -and @(Get-Entries $site | Where-Object { $_.Id -eq $staleId })[0].Status -eq 'Running') (Format-Result $site $r)
+Remove-Site $site
+$site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
+$r = Invoke-Script $site -Behaviour 'StartingElsewhereStops' -Settle 5
+Check 'Starting entry reads Running, then stops: fails, no start requested' ("$($r.Error)" -like '*did not stay running*' -and ((Get-Requests $site) -join '|') -eq 'ReloadServices') (Format-Result $site $r)
 Remove-Site $site
 $site = New-Site $withLine -Services @{ $historyId = $historyValue; $staleId = $staleStarting }
 $r = Invoke-Script $site -Behaviour 'StartingSettlesStopped'

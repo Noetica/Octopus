@@ -42,17 +42,23 @@ function Start-FakeControlProgram {
     # StartStuck: it stays at Starting.  StartIgnored: it stays at Stopped.
     # NoHeartbeat: TOD is never written.  SlotBlocked: as Normal, then a request nobody takes arrives
     # once the service reads Running.
+    # StartedElsewhere: something else has already started it, and it reads Running after 1.5 s.
+    # StartedElsewhereDies: the same, but it reads Stopped 2 s after that.
+    # FreezesAfterStart: as Normal, then the Control Program hangs: no more TOD or status changes.
     # In every case a second Start while the service is up, or coming up, leaves it Stopped for good.
     param([string]$Behaviour, [string]$Control, [string]$Services, [string]$Log)
     Start-Job -ArgumentList $Behaviour, $Control, $Services, $Log, $serviceId -ScriptBlock {
         param($behaviour, $control, $services, $log, $id)
         function Set-Status($status) { Set-ItemProperty -LiteralPath $services -Name $id -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$status" }
         $startedAt = $null; $killed = $false; $tick = 0
+        if ($behaviour -like 'StartedElsewhere*') { $startedAt = Get-Date }
         $until = (Get-Date).AddSeconds(90)
         while ((Get-Date) -lt $until) {
             if ($null -ne $startedAt -and -not $killed) {
                 $age = ((Get-Date) - $startedAt).TotalSeconds
-                if ($behaviour -eq 'Normal' -and $age -ge 1.5) { Set-Status 'Running' }
+                if ($behaviour -in 'Normal', 'StartedElsewhere', 'FreezesAfterStart' -and $age -ge 1.5) { Set-Status 'Running' }
+                if ($behaviour -eq 'StartedElsewhereDies' -and $age -ge 1.5) { if ($age -ge 3.5) { Set-Status 'Stopped' } else { Set-Status 'Running' } }
+                if ($behaviour -eq 'FreezesAfterStart' -and $age -ge 2.5) { Start-Sleep -Seconds 60 }
                 if ($behaviour -eq 'SlotBlocked' -and $age -ge 1.5) {
                     Set-Status 'Running'
                     Set-ItemProperty -LiteralPath $control -Name 'Request' -Value 'ReloadServices'
@@ -134,6 +140,15 @@ try {
 
     $r = Invoke-Case -Behaviour 'SlotBlocked'
     Check 'Another request gets stuck after the start: the step gives up instead of hanging' ("$($r.Error)" -like '*Gave up waiting*' -and $r.Starts -eq 1) $r.Text
+
+    $r = Invoke-Case -Behaviour 'StartedElsewhere' -Status 'Starting'
+    Check 'Started by something else and stays up: passes, nothing requested' ($null -eq $r.Error -and $r.Starts -eq 0 -and $r.Status -eq 'Running') $r.Text
+
+    $r = Invoke-Case -Behaviour 'StartedElsewhereDies' -Status 'Starting'
+    Check 'Started by something else, then stops: the step fails, nothing requested' ("$($r.Error)" -like '*did not stay running*' -and $r.Starts -eq 0) $r.Text
+
+    $r = Invoke-Case -Behaviour 'FreezesAfterStart'
+    Check 'Control Program hangs after the service reads Running: the step fails' ("$($r.Error)" -like '*Gave up waiting*' -and $r.Starts -eq 1) $r.Text
 
     $r = Invoke-Case -Status 'Running'
     Check 'Already Running: nothing requested' ($null -eq $r.Error -and $r.Starts -eq 0) $r.Text

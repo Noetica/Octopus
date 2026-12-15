@@ -51,7 +51,8 @@
         Running within -StartTimeoutSeconds of the start request. An entry that reads Starting is
         left to finish and never started over, because the Control Program stops a service before
         it starts it; the start request goes only to an entry that reads Stopped.
-      - the entry stops reading Running within -SettleSeconds of first reading it (ENG-1268).
+      - the entry stops reading Running within -SettleSeconds of first reading it, whoever started it,
+        or the Control Program writes no new TOD to confirm it is still running (ENG-1268).
     Earlier versions printed a warning in most of those cases and went on to reload and start, so a
     deploy could finish green with no service registered, and started by name through a resolver
     that matched the name anywhere in any entry.
@@ -79,7 +80,7 @@
     120; the Control Program reports Starting for up to 180 seconds after a start.
 
 .PARAMETER SettleSeconds
-    How long the entry must keep reading Running after the start before the step succeeds. Defaults
+    How long the entry must keep reading Running before the step succeeds. Defaults
     to 10; the Control Program refreshes the status it lists every 3 seconds.
 
 .EXAMPLE
@@ -726,6 +727,25 @@ function Get-EntryStatus([string]$Id) {
     return $current[0].Status
 }
 
+function Confirm-StaysRunning {
+    # Every reading needs a new TOD first: if the Control Program hangs, the last status stays listed
+    # but proves nothing.
+    Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
+    $settled = (Get-Date).AddSeconds($SettleSeconds)
+    $deadline = $settled.AddSeconds($StartTimeoutSeconds)
+    while ($true) {
+        if (-not (Wait-ForNextHeartbeat $ControlPanelPath $deadline)) {
+            throw "$PackageName read Running, but the Control Program then wrote no further TOD heartbeat, so whether it stayed running is unknown. $infState Check that the Control Program and $PackageName are running."
+        }
+        $current = Get-EntryStatus $entry.Id
+        if (-not [string]::Equals($current, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "$PackageName started but did not stay running: it now reads '$current'. $infState Check the service's own log, then start it by hand in the Control Program."
+        }
+        if ((Get-Date) -ge $settled) { break }
+    }
+    Write-Host "## $PackageName is Running."
+}
+
 # The Control Program's Start stops the process first (SynthesysService::Start calls Stop), so a
 # start sent to an entry that reads Starting would kill a worker that is coming up normally, and one
 # sent while it reads Stopping would race the stop. Wait for either to settle, and start only from
@@ -745,7 +765,8 @@ while ($true) {
         }
     }
     if ([string]::Equals($status, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
-        Write-Host "## $PackageName is Running. Nothing to start."
+        Write-Host "## $PackageName is already Running. Nothing to start."
+        Confirm-StaysRunning
         return
     }
     if (-not [string]::Equals($status, 'Stopped', [StringComparison]::OrdinalIgnoreCase)) {
@@ -784,13 +805,4 @@ while ($true) {
     }
     Start-Sleep -Milliseconds 1000
 }
-Write-Host "## $PackageName is Running. Checking it stays up for $SettleSeconds seconds..."
-$deadline = (Get-Date).AddSeconds($SettleSeconds)
-while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Milliseconds 1000
-    $lastStatus = Get-EntryStatus $entry.Id
-    if (-not [string]::Equals($lastStatus, 'Running', [StringComparison]::OrdinalIgnoreCase)) {
-        throw "$PackageName started but did not stay running: it now reads '$lastStatus'. $infState Check the service's own log, then start it by hand in the Control Program."
-    }
-}
-Write-Host "## $PackageName is Running."
+Confirm-StaysRunning

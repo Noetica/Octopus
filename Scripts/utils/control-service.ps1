@@ -4,7 +4,7 @@ $script:scriptPath = $PSScriptRoot
 $script:controlPanel = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ControlPanel'
 $script:serviceManager = 'HKLM:\SOFTWARE\Noetica\Synthesys\Services\ServicesManager'
 $script:logger = File-Logger 
-# How long a service may take to read Running after its start request, and how long it must then stay Running.
+# How long a service may take to read Running, and how long it must then stay Running.
 $script:startTimeoutSeconds = 120
 $script:settleSeconds = 10
 
@@ -82,7 +82,8 @@ function Start-Target {
         Start-Sleep -Milliseconds 500
 
         # The Control Program removes a request before acting on it and writes TOD after every check,
-        # so the status is only read once TOD has changed with no request waiting.
+        # so the status is only read when TOD has changed with no request waiting. Every reading needs
+        # a new TOD: if the Control Program hangs, the last status stays listed but proves nothing.
         $control = (Get-ItemProperty -Path $script:controlPanel).PSObject.Properties
         if ($null -ne $control['Request']) {
             $idleHeartbeat = $null
@@ -93,19 +94,16 @@ function Start-Target {
         }
         if ($null -eq $idleHeartbeat) { $idleHeartbeat = $control['TOD'].Value }
         if ($control['TOD'].Value -eq $idleHeartbeat) { continue }
+        $idleHeartbeat = $control['TOD'].Value
 
         $entry = (Get-ItemProperty -Path $script:serviceManager).PSObject.Properties[$target.UUID]
         if ($null -eq $entry) { throw "The Control Program no longer lists $($target.Name) ($($target.UUID))." }
         $status = ([string]$entry.Value).Split(',')[-1].Trim()
 
         if ($status -eq 'Running') {
-            if (-not $requested) {
-                $script:logger.Log('Info', "$($target.Name) is already Running.")
-                return
-            }
             if ($null -eq $runningSince) {
                 $runningSince = Get-Date
-                $deadline = $runningSince.AddSeconds($script:settleSeconds + 30)
+                $deadline = $runningSince.AddSeconds($script:settleSeconds + $script:startTimeoutSeconds)
             }
             if ((Get-Date) -ge $runningSince.AddSeconds($script:settleSeconds)) {
                 $script:logger.Log('Info', "$($target.Name) is Running.")
