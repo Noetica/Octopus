@@ -39,11 +39,24 @@
         [System Services] only on the primary, so the legacy CallLogger listed there runs on the
         primary and the deploy registers the new worker there. On any other machine this runbook
         would stop nothing and edit the primary's line, so it refuses and names the primary.
+      - [System] TenantName is also found by GetPrivateProfileString, the Windows call PhUtil reads
+        it with. That call treats a UTF-8 byte order mark as part of the first line, so a header on
+        the first line of a file saved with one is not seen and the worker finds no TenantName and
+        refuses to start, although the text holds one.
+      - The server path PhUtil gives the worker, and so the Spool\CallLogger folder it polls, is
+        usable: on the primary (registry Server names this machine) [System] LocalServerPath, when
+        set, is a non-blank absolute path (an empty value gives a relative spool under the
+        worker's own folder, read by nothing else) and the registry Server value stands in when it
+        is not set; on any other machine the registry Server value is a UNC path, as PhUtil
+        requires. Legacy computes its path the same way, so a bad edit shows only at a restart.
       - An x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x with no prerelease suffix) is
-        installed where the worker's apphost will look for it: DOTNET_ROOT if set, else the x64
-        install location the installer registers under HKLM\SOFTWARE\dotnet\Setup, else
-        Program Files\dotnet. The PATH is not consulted: it can point at an x86 or preview install
-        the x64 worker cannot use.
+        installed where the worker's apphost will look for it: DOTNET_ROOT_X64 or DOTNET_ROOT if
+        set, else the x64 install location the installer registers under HKLM\SOFTWARE\dotnet\Setup,
+        else Program Files\dotnet. The PATH is not consulted: it can point at an x86 or preview
+        install the x64 worker cannot use. The variables are read twice, from this process's
+        environment and from the machine environment the Control Program's services inherit, and
+        every host either chooses must pass: the apphost runs with the Control Program's
+        environment, not this runbook's.
       - [System Services] has an active line whose executable is CallLogger.exe. If it has none, the
         legacy CallLogger is already retired: the runbook says so and changes nothing, except that a
         legacy entry the Control Program still lists is reloaded away.
@@ -119,10 +132,20 @@
     The registry key the Control Program takes requests from. Defaults to the live key.
 
 .PARAMETER DotnetPath
-    The dotnet host asked for its runtime list. By default the runbook resolves the x64 install the
-    worker's apphost will use (DOTNET_ROOT, the registered x64 install location, then
-    Program Files\dotnet), never the PATH. Set it only to test the runbook against another host; the
-    host must report x64.
+    The dotnet host asked for its runtime list when no DOTNET_ROOT variable chooses one. By default
+    the runbook resolves the x64 install the worker's apphost will use (DOTNET_ROOT_X64 or
+    DOTNET_ROOT, the registered x64 install location, then Program Files\dotnet), never the PATH,
+    once from this process's environment and once from the machine environment the Control
+    Program's services inherit; every host so chosen is checked. Set it only to test the runbook
+    against another host; the host must report x64.
+
+.PARAMETER EnvironmentKeyPath
+    The registry key holding the machine environment (DOTNET_ROOT_X64, DOTNET_ROOT). Defaults to
+    the live key; the tests point it at a key under HKCU.
+
+.PARAMETER DotnetHostName
+    The host file looked for under a DOTNET_ROOT folder. Defaults to dotnet.exe; the tests pass the
+    name of their fake host.
 
 .PARAMETER ServerName
     This machine's name as the Control Program knows it, compared with [System] Server and with
@@ -166,6 +189,14 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$DotnetPath,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$EnvironmentKeyPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$DotnetHostName = 'dotnet.exe',
 
     [Parameter(Mandatory = $false)]
     [string]$ServerName,
@@ -453,6 +484,31 @@ $headerPattern = '^[ \t]*\[([^\]]*)\]'
 $trimChars = [char[]]" `t`v`f`r`n"
 
 # --- INF helpers ---------------------------------------------------------------------------------
+
+# PhUtil reads synthesys.inf with GetPrivateProfileStringW (LegacyInf, InfCache). Reading a value
+# through the same call shows what the worker will see, which the text alone does not: that call
+# takes a UTF-8 byte order mark as part of the first line, so a header there is not a header to it.
+if (-not ('Noetica.Octopus.PrivateProfile' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace Noetica.Octopus {
+    public static class PrivateProfile {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetPrivateProfileStringW")]
+        private static extern uint Read(string section, string key, string fallback, StringBuilder value, int size, string file);
+        public static string Get(string section, string key, string fallback, string file) {
+            StringBuilder value = new StringBuilder(4096);
+            Read(section, key, fallback, value, value.Capacity, file);
+            return value.ToString();
+        }
+    }
+}
+'@
+}
+function Read-ProfileValue([string]$Section, [string]$Key, [string]$Fallback, [string]$File) {
+    return [Noetica.Octopus.PrivateProfile]::Get($Section, $Key, $Fallback, $File)
+}
 
 function Get-LeafName([string]$Text) {
     # The file name of an executable field, with or without a folder, trimmed as the Control
@@ -754,7 +810,8 @@ function Wait-ForCallLoggerExit([datetime]$Deadline) {
 # computer name. It reads the key without KEY_WOW64_64KEY, so a 32-bit build sees the 32-bit view:
 # that view is read first, then the 64-bit one. The computer name is the fallback when neither
 # holds the value.
-function Get-MachineNameToUse([string]$Path) {
+function Get-SynthesysValue([string]$Path, [string]$Name) {
+    # A string value under the Synthesys key, 32-bit view first; $null when it is not there.
     if ($Path -like 'HKLM:\*') {
         foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
             $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
@@ -762,7 +819,7 @@ function Get-MachineNameToUse([string]$Path) {
                 $key = $hive.OpenSubKey($Path.Substring('HKLM:\'.Length))
                 if ($null -eq $key) { continue }
                 try {
-                    $value = [string]$key.GetValue('MachineNameToUse')
+                    $value = [string]$key.GetValue($Name)
                     if (-not [string]::IsNullOrEmpty($value)) { return $value }
                 }
                 finally { $key.Dispose() }
@@ -771,10 +828,11 @@ function Get-MachineNameToUse([string]$Path) {
         }
         return $null
     }
-    $item = Get-ItemProperty -LiteralPath $Path -Name 'MachineNameToUse' -ErrorAction SilentlyContinue
-    if ($null -eq $item -or [string]::IsNullOrEmpty([string]$item.MachineNameToUse)) { return $null }
-    return [string]$item.MachineNameToUse
+    $item = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $item -or [string]::IsNullOrEmpty([string]$item.$Name)) { return $null }
+    return [string]$item.$Name
 }
+function Get-MachineNameToUse([string]$Path) { return Get-SynthesysValue $Path 'MachineNameToUse' }
 
 if ([string]::IsNullOrEmpty($ServerName)) {
     $ServerName = Get-MachineNameToUse $SynthesysKeyPath
@@ -1000,6 +1058,13 @@ if ([string]::IsNullOrWhiteSpace($tenantName)) {
 if ($tenantName -match '[^\x20-\x7E]') {
     throw "[System] TenantName in $infFile is not plain ASCII. The new statistics worker refuses to start on it (ENG-1133). Correct it, then run this runbook again. Nothing was changed."
 }
+# The worker reads it with GetPrivateProfileString, which must find it too: a UTF-8 byte order mark
+# before a [System] header on the first line hides that section from it, and the worker then refuses
+# to start on a file whose text holds a TenantName.
+$tenantSeen = Read-ProfileValue 'System' 'TenantName' '' $infFile
+if ([string]::IsNullOrWhiteSpace($tenantSeen)) {
+    throw "[System] TenantName is in the text of $infFile, but GetPrivateProfileString, the Windows call the new statistics worker reads it with (PhUtil), returns none: a UTF-8 byte order mark before a [System] header on the first line hides that section from it. The worker would refuse to start (ENG-1133), leaving this tenant with no CallLogger. Save the file without the byte order mark, or put a blank line before the header, then run this runbook again. Nothing was changed."
+}
 Write-Host "[System] TenantName is $tenantName."
 
 # 2b. This machine is the primary Synthesys server. The Control Program reads [System Services] only
@@ -1021,16 +1086,58 @@ if (-not $serverUpper.StartsWith("\\$($ServerName.ToUpperInvariant())\", [String
 }
 Write-Host "[System] Server is ${serverValue}: this machine is the primary server."
 
-# 3. An x64 release .NET 10 runtime where the worker's apphost will look: DOTNET_ROOT, the x64
-#    install location the installer registers, then Program Files\dotnet. The PATH is not consulted:
-#    it can point at an x86 or preview install the x64 worker cannot use. The InstallDotNet10
-#    runbook installs the runtime; this only confirms it is there.
-function Resolve-DotnetHost([string]$Explicit) {
-    if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
-    foreach ($name in @('DOTNET_ROOT_X64', 'DOTNET_ROOT')) {
-        $root = [Environment]::GetEnvironmentVariable($name)
-        if ($root -and (Test-Path -LiteralPath $root -PathType Container)) { return (Join-Path $root 'dotnet.exe') }
+# 2c. The server path PhUtil gives the worker (ServerPath), under which it polls Spool\CallLogger.
+#     Legacy computes it the same way, so a bad edit made while legacy runs shows only at a restart.
+#     PhUtil: registry Server (SOFTWARE\Noetica\Synthesys, 32-bit view) names the server; when its
+#     host is this machine's name (MachineNameToUse, compared case-sensitively), the path is
+#     [System] LocalServerPath with the registry value as the default for a missing key; an empty
+#     value is returned empty, which makes the spool a relative folder under the worker's own
+#     directory, read by no producer. On any other machine the registry value is the path and must
+#     be UNC, or PhUtil throws. LocalServerPath is read with the worker's call (see TenantName).
+$registryServer = Get-SynthesysValue $SynthesysKeyPath 'Server'
+if ([string]::IsNullOrWhiteSpace($registryServer)) {
+    throw "The registry value Server under $SynthesysKeyPath is not set. PhUtil takes the new statistics worker's server path from it (and the legacy CallLogger's), so the worker could not find its spool. Set it to the Synthesys share (\\$ServerName\Synthesys\), then run this runbook again. Nothing was changed."
+}
+$registryParts = $registryServer.Split([char[]]'\', 4)
+$registryHost = if ($registryParts.Count -gt 2) { $registryParts[2] } else { '' }
+$missingMarker = '<<LocalServerPath not set>>'
+if ($registryHost -ceq $ServerName) {
+    $localServerPath = Read-ProfileValue 'System' 'LocalServerPath' $missingMarker $infFile
+    if ($localServerPath -ceq $missingMarker) {
+        $workerServerPath = $registryServer
+        Write-Host "[System] LocalServerPath is not set: the worker's server path is the registry Server value, $workerServerPath."
     }
+    else {
+        if ([string]::IsNullOrWhiteSpace($localServerPath)) {
+            throw "[System] LocalServerPath in $infFile is set but empty. PhUtil hands the new statistics worker an empty server path (an empty value is not the default), so it would poll Spool\CallLogger under its own folder, where nothing writes, and read Running while statistics and history pile up in the real spool. The legacy CallLogger would do the same at its next start. Set the path (or comment the line out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+        }
+        if ($localServerPath -notmatch '^([A-Za-z]:\\|\\\\[^\\])') {
+            throw "[System] LocalServerPath in $infFile is '$localServerPath', not an absolute path (a drive or a UNC share). PhUtil hands it to the new statistics worker as it is, so the worker would poll Spool\CallLogger relative to its own folder, where nothing writes, and read Running while statistics and history pile up in the real spool. Set the full path (or comment the line out for the registry Server value, $registryServer), then run this runbook again. Nothing was changed."
+        }
+        $workerServerPath = $localServerPath
+        Write-Host "[System] LocalServerPath is ${workerServerPath}: the worker's server path."
+    }
+}
+else {
+    if (-not $registryServer.StartsWith('\\', [StringComparison]::Ordinal)) {
+        throw "The registry value Server under $SynthesysKeyPath is '$registryServer' and its server name does not match this machine's name ($ServerName) exactly, so PhUtil takes it as the new statistics worker's server path and requires a UNC path there (\\server\share\); it would throw and the worker would not start. Set Server to the share, or make MachineNameToUse match its server name, then run this runbook again. Nothing was changed."
+    }
+    $workerServerPath = $registryServer
+    Write-Host "Registry Server ($registryServer) does not name this machine ($ServerName) exactly: the worker's server path is that UNC path."
+}
+
+# 3. An x64 release .NET 10 runtime where the worker's apphost will look: DOTNET_ROOT_X64 or
+#    DOTNET_ROOT, the x64 install location the installer registers, then Program Files\dotnet. The
+#    PATH is not consulted: it can point at an x86 or preview install the x64 worker cannot use.
+#    The apphost runs with the Control Program's environment, not this runbook's, so the variables
+#    are read twice, from this process and from the machine environment (what a service, and the
+#    Control Program started at logon, inherits), and every host either chooses is checked. A
+#    variable set for the Control Program's account alone is the one case this cannot see. The
+#    InstallDotNet10 runbook installs the runtime; this only confirms it is there.
+function Get-RegisteredDotnetHost([string]$Explicit) {
+    # The host when no DOTNET_ROOT variable applies: -DotnetPath, else the registered x64 install,
+    # else Program Files\dotnet.
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
     try {
         $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry32)
         try {
@@ -1038,7 +1145,7 @@ function Resolve-DotnetHost([string]$Explicit) {
             if ($null -ne $key) {
                 try {
                     $location = [string]$key.GetValue('InstallLocation')
-                    if (-not [string]::IsNullOrWhiteSpace($location)) { return (Join-Path $location 'dotnet.exe') }
+                    if (-not [string]::IsNullOrWhiteSpace($location)) { return (Join-Path $location $DotnetHostName) }
                 }
                 finally { $key.Close() }
             }
@@ -1048,31 +1155,61 @@ function Resolve-DotnetHost([string]$Explicit) {
     catch { }
     $programFiles = [Environment]::GetEnvironmentVariable('ProgramW6432')
     if ([string]::IsNullOrWhiteSpace($programFiles)) { $programFiles = $env:ProgramFiles }
-    return (Join-Path $programFiles 'dotnet\dotnet.exe')
+    return (Join-Path $programFiles "dotnet\$DotnetHostName")
+}
+function Get-EnvironmentDotnetRoot([string]$Scope) {
+    # The first of DOTNET_ROOT_X64, DOTNET_ROOT in the scope that names an existing folder, as the
+    # apphost takes it; $null when neither does.
+    foreach ($name in @('DOTNET_ROOT_X64', 'DOTNET_ROOT')) {
+        $root = $null
+        if ($Scope -eq 'process') { $root = [Environment]::GetEnvironmentVariable($name) }
+        else {
+            $item = Get-ItemProperty -LiteralPath $EnvironmentKeyPath -Name $name -ErrorAction SilentlyContinue
+            if ($null -ne $item) { $root = [string]$item.$name }
+        }
+        if ($root -and (Test-Path -LiteralPath $root -PathType Container)) { return [PSCustomObject]@{ Name = $name; Root = $root } }
+    }
+    return $null
+}
+function Test-DotnetHost([string]$DotnetHost, [string]$ChosenBy) {
+    if (-not (Test-Path -LiteralPath $DotnetHost -PathType Leaf)) {
+        throw "dotnet was not found at $DotnetHost ($ChosenBy), so the .NET 10 runtime the new statistics worker needs is not where its apphost would look. Run the InstallDotNet10 runbook first. Nothing was changed."
+    }
+    $hostInfo = @(& $DotnetHost --info) -join "`n"
+    if ($hostInfo -notmatch '(?m)^Host:\s*\n[ \t]+Version:[^\n]*\n[ \t]+Architecture:[ \t]+x64[ \t\r]*$') {
+        throw "dotnet at $DotnetHost ($ChosenBy) did not report an x64 host. Install the x64 .NET 10 runtime (InstallDotNet10 runbook), then run this runbook again. Nothing was changed."
+    }
+    $runtimes = @(& $DotnetHost --list-runtimes | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet --list-runtimes failed (exit code $LASTEXITCODE) at $DotnetHost ($ChosenBy): $($runtimes -join ' ') Nothing was changed."
+    }
+    # A release runtime, 10.<minor>.<patch> with no prerelease suffix: a release build of the worker
+    # does not roll forward onto a preview runtime by default.
+    $netCore10 = @($runtimes | Where-Object { $_ -match '^Microsoft\.NETCore\.App 10\.\d+\.\d+ ' })
+    if ($netCore10.Count -eq 0) {
+        throw "No x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x) is installed at $DotnetHost ($ChosenBy); it lists: $($runtimes -join '; '). Run the InstallDotNet10 runbook first. Nothing was changed."
+    }
+    Write-Host "Found $($netCore10[0]) at $DotnetHost ($ChosenBy)."
 }
 
-$dotnetHost = Resolve-DotnetHost $DotnetPath
-if ($null -eq $dotnetHost) {
-    throw "dotnet was not found: no x64 host under DOTNET_ROOT, the registered x64 install location or Program Files\dotnet, so the .NET 10 runtime the new statistics worker needs is not installed. Run the InstallDotNet10 runbook first. Nothing was changed."
+$registeredHost = Get-RegisteredDotnetHost $DotnetPath
+$dotnetCandidates = @()
+foreach ($scope in @(@{ Key = 'process'; Label = "this process's environment" }, @{ Key = 'machine'; Label = "the machine environment, which the Control Program's services inherit" })) {
+    $envRoot = Get-EnvironmentDotnetRoot $scope.Key
+    if ($null -ne $envRoot) {
+        $dotnetCandidates += [PSCustomObject]@{ Path = (Join-Path $envRoot.Root $DotnetHostName); ChosenBy = "chosen by $($envRoot.Name) in $($scope.Label)" }
+    }
+    else {
+        $dotnetCandidates += [PSCustomObject]@{ Path = $registeredHost; ChosenBy = "no DOTNET_ROOT variable in $($scope.Label), so the registered x64 install or Program Files" }
+    }
 }
-if (-not (Test-Path -LiteralPath $dotnetHost -PathType Leaf)) {
-    throw "dotnet was not found at $dotnetHost. Nothing was changed."
+$dotnetChecked = @{}
+foreach ($candidate in $dotnetCandidates) {
+    $candidateKey = $candidate.Path.ToLowerInvariant()
+    if ($dotnetChecked.ContainsKey($candidateKey)) { continue }
+    $dotnetChecked[$candidateKey] = $true
+    Test-DotnetHost $candidate.Path $candidate.ChosenBy
 }
-$hostInfo = @(& $dotnetHost --info) -join "`n"
-if ($hostInfo -notmatch '(?m)^Host:\s*\n[ \t]+Version:[^\n]*\n[ \t]+Architecture:[ \t]+x64[ \t\r]*$') {
-    throw "dotnet at $dotnetHost did not report an x64 host. Install the x64 .NET 10 runtime (InstallDotNet10 runbook), then run this runbook again. Nothing was changed."
-}
-$runtimes = @(& $dotnetHost --list-runtimes | ForEach-Object { "$_" })
-if ($LASTEXITCODE -ne 0) {
-    throw "dotnet --list-runtimes failed (exit code $LASTEXITCODE) at ${dotnetHost}: $($runtimes -join ' ') Nothing was changed."
-}
-# A release runtime, 10.<minor>.<patch> with no prerelease suffix: a release build of the worker
-# does not roll forward onto a preview runtime by default.
-$netCore10 = @($runtimes | Where-Object { $_ -match '^Microsoft\.NETCore\.App 10\.\d+\.\d+ ' })
-if ($netCore10.Count -eq 0) {
-    throw "No x64 release .NET 10 runtime (Microsoft.NETCore.App 10.x) is installed at ${dotnetHost}; it lists: $($runtimes -join '; '). Run the InstallDotNet10 runbook first. Nothing was changed."
-}
-Write-Host "Found $($netCore10[0]) at $dotnetHost"
 
 # 4. The legacy line. Its executable is CallLogger.exe; the new worker's line starts StartCallLogger.bat.
 # The section is found as the Control Program and the deploy's registration script find it. An

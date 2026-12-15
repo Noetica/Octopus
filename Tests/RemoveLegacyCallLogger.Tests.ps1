@@ -35,6 +35,14 @@ function Test-SameBytes([byte[]]$A, [byte[]]$B) {
 
 $registryRoot = 'HKCU:\Software\NoeticaTests\RemoveLegacyCallLogger'
 
+# The runtime check reads DOTNET_ROOT_X64 / DOTNET_ROOT from this process: cleared for the run so a
+# developer's own setting does not reach the cases, and put back at the end.
+$savedDotnetRoots = @{}
+foreach ($name in @('DOTNET_ROOT_X64', 'DOTNET_ROOT')) {
+    $savedDotnetRoots[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name, $null)
+}
+
 # ServicesManager values are Name,Description,Executable,Priority,Running, one per service id.
 $legacyId = '6f1c2b3a-1111-4111-8111-000000000001'
 $newId = '6f1c2b3a-2222-4222-8222-000000000002'
@@ -46,6 +54,15 @@ $otherValue = 'HistoryLogger,Writes CRM history, with a comma,HistoryLogger.exe,
 $runtime10 = 'Microsoft.NETCore.App 10.0.1 [C:\Program Files\dotnet\shared\Microsoft.NETCore.App]'
 $runtime10Preview = 'Microsoft.NETCore.App 10.0.0-rc.2.25502.107 [C:\Program Files\dotnet\shared\Microsoft.NETCore.App]'
 $runtime8 = 'Microsoft.NETCore.App 8.0.22 [C:\Program Files\dotnet\shared\Microsoft.NETCore.App]'
+
+function New-FakeDotnet([string]$Folder, [string[]]$Runtimes, [string]$Architecture = 'x64') {
+    # A dotnet.cmd in $Folder that lists $Runtimes and reports an $Architecture host.
+    $dotnet = Join-Path $Folder 'dotnet.cmd'
+    $cmd = @('@echo off', 'if "%1"=="--info" goto info') + @($Runtimes | ForEach-Object { "echo $_" })
+    $cmd += @('exit /b 0', ':info', 'echo Host:', 'echo   Version: 10.0.1', "echo   Architecture: $Architecture")
+    [System.IO.File]::WriteAllLines($dotnet, [string[]]$cmd, [System.Text.Encoding]::ASCII)
+    return $dotnet
+}
 
 function New-Site {
     # A temp folder with synthesys.inf holding $InfBytes and a fake dotnet that lists $Runtimes, plus
@@ -64,14 +81,14 @@ function New-Site {
         $dotnetDir = Join-Path $dir $DotnetFolder
         New-Item -ItemType Directory -Path $dotnetDir -Force | Out-Null
     }
-    $dotnet = Join-Path $dotnetDir 'dotnet.cmd'
-    $cmd = @('@echo off', 'if "%1"=="--info" goto info') + @($Runtimes | ForEach-Object { "echo $_" })
-    $cmd += @('exit /b 0', ':info', 'echo Host:', 'echo   Version: 10.0.1', "echo   Architecture: $Architecture")
-    [System.IO.File]::WriteAllLines($dotnet, [string[]]$cmd, [System.Text.Encoding]::ASCII)
+    $dotnet = New-FakeDotnet $dotnetDir $Runtimes $Architecture
     $key = "$registryRoot\$id"
     $control = "$key\ControlPanel"
     $servicesKey = "$key\ServicesManager"
     New-Item -Path $control -Force | Out-Null
+    # PhUtil takes the worker's server path from the registry Server value (the typical INF names
+    # the same server in [System] Server).
+    New-ItemProperty -LiteralPath $key -Name 'Server' -Value '\\TESTSRV\Synthesys\' -PropertyType String | Out-Null
     if (-not $NoTod) { New-ItemProperty -LiteralPath $control -Name 'TOD' -Value '09:00:00' -PropertyType String | Out-Null }
     if (-not $NoServicesKey) {
         New-Item -Path $servicesKey -Force | Out-Null
@@ -178,12 +195,15 @@ function Invoke-Runbook {
     # error, or $null on success, and the warnings.
     # -ResolveServerName leaves -ServerName out, so the runbook reads MachineNameToUse from the
     # site's key (-SynthesysKeyPath) as it reads the live one.
-    param($Site, [string]$Behaviour = 'Normal', [string]$Mutex = 'UntilStop', [switch]$WhatIf, [switch]$UseOctopusVariable, [int]$Timeout = 20, [string]$DotnetPath, [switch]$NoControlProgram, [switch]$ResolveServerName)
+    param($Site, [string]$Behaviour = 'Normal', [string]$Mutex = 'UntilStop', [switch]$WhatIf, [switch]$UseOctopusVariable, [int]$Timeout = 20, [string]$DotnetPath, [switch]$NoControlProgram, [switch]$ResolveServerName, [hashtable]$Extra = @{})
     if (-not $DotnetPath) { $DotnetPath = $Site.Dotnet }
     $job = $null
     if (-not $NoControlProgram) { $job = Start-FakeControlProgram $Site $Behaviour $Mutex }
-    $server = @{ ServerName = 'TESTSRV' }
+    # The runbook reads the Synthesys key for MachineNameToUse (with -ResolveServerName) and for
+    # Server; the site's key stands in for the live one.
+    $server = @{ ServerName = 'TESTSRV'; SynthesysKeyPath = $Site.Key }
     if ($ResolveServerName) { $server = @{ SynthesysKeyPath = $Site.Key } }
+    $server += $Extra
     $err = $null
     $warnings = @()
     try {
@@ -411,6 +431,41 @@ foreach ($case in @('MaxParallelMove=-1', 'MaxParallelMove=4', 'MaxParallelMove=
     Remove-Site $site
 }
 
+# 3d. The worker's server path, computed as PhUtil computes it. On the primary (registry Server
+#     names this machine, exact case) [System] LocalServerPath, when set, must be a non-blank
+#     absolute path; a missing key falls back to the registry value. Registry Server itself must be
+#     set, and when its server name is not this machine's exactly it must be UNC, as PhUtil requires.
+foreach ($case in @(@{ Line = 'LocalServerPath='; Text = '*LocalServerPath*set but empty*' }, @{ Line = 'LocalServerPath=Spool'; Text = "*LocalServerPath*'Spool', not an absolute path*" }, @{ Line = 'LocalServerPath=\Synthesys\'; Text = '*not an absolute path*' })) {
+    $in = New-Inf @('TenantName=Contoso', $serverLine, $case.Line) $callLoggerLines @($legacyLine)
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "Server path refused ($($case.Line)): fails naming it" ($null -ne $r.Error -and "$($r.Error)" -like $case.Text -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "Server path refused ($($case.Line)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+foreach ($case in @('LocalServerPath=C:\Synthesys\', 'LocalServerPath=\\TESTSRV\Synthesys\', ';LocalServerPath=')) {
+    $in = New-Inf @('TenantName=Contoso', $serverLine, $case) $callLoggerLines @($legacyLine)
+    $expected = New-Inf @('TenantName=Contoso', $serverLine, $case) $callLoggerLines @(";$legacyLine")
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "Server path accepted ($case): line commented out" ($null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $expected)) "$($r.Error)"
+    Remove-Site $site
+}
+$site = New-Site $typical
+Remove-ItemProperty -LiteralPath $site.Key -Name 'Server'
+$r = Invoke-Runbook $site
+Check 'Registry Server missing: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*registry value Server*is not set*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Registry Server missing: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+# MachineNameToUse in another case than registry Server's host: PhUtil takes the other branch and
+# needs a UNC path there (it has one: accepted); a local path there is refused.
+$site = New-Site $typical
+New-ItemProperty -LiteralPath $site.Key -Name 'MachineNameToUse' -Value 'testsrv' -PropertyType String | Out-Null
+Set-ItemProperty -LiteralPath $site.Key -Name 'Server' -Value 'C:\Synthesys\'
+$r = Invoke-Runbook $site -ResolveServerName
+Check 'Registry Server not UNC and MachineNameToUse in another case: refused' ($null -ne $r.Error -and "$($r.Error)" -like '*requires a UNC path*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Remove-Site $site
+
 # 4. TenantName: the new worker refuses to start without a plain-ASCII value, so the runbook refuses first.
 $tenantCases = @(
     @{ Label = 'missing key'; Inf = (New-Inf @('HybridDialler=no') $callLoggerLines @($legacyLine)) },
@@ -450,6 +505,59 @@ $site = New-Site $typical
 $r = Invoke-Runbook $site -DotnetPath (Join-Path $site.Dir 'no-such-dotnet.cmd')
 Check 'dotnet missing: fails' ($null -ne $r.Error -and "$($r.Error)" -like '*dotnet was not found*') "$($r.Error)"
 Check 'dotnet missing: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+
+# 5b. The apphost runs with the Control Program's environment, so DOTNET_ROOT_X64 / DOTNET_ROOT are
+#     read from this process and from the machine environment (the site's Environment key stands in
+#     for the live one) and every host either chooses must pass. A variable naming a folder that
+#     does not exist is skipped, as the apphost skips it.
+function New-EnvironmentDotnet($Site, [string]$Folder, [string[]]$Runtimes) {
+    $dir = Join-Path $Site.Dir $Folder
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    New-FakeDotnet $dir $Runtimes | Out-Null
+    return $dir
+}
+$site = New-Site $typical
+$extra = @{ EnvironmentKeyPath = "$($site.Key)\Environment"; DotnetHostName = 'dotnet.cmd' }
+New-Item -Path $extra.EnvironmentKeyPath -Force | Out-Null
+$env:DOTNET_ROOT_X64 = New-EnvironmentDotnet $site 'process-root' @($runtime8)
+$r = Invoke-Runbook $site -Extra $extra
+$env:DOTNET_ROOT_X64 = $null
+Check 'DOTNET_ROOT_X64 in this process without .NET 10: fails naming the variable' ($null -ne $r.Error -and "$($r.Error)" -like "*chosen by DOTNET_ROOT_X64 in this process's environment*" -and "$($r.Error)" -like '*.NET 10 runtime*') "$($r.Error)"
+Check 'DOTNET_ROOT_X64 in this process without .NET 10: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical
+$extra = @{ EnvironmentKeyPath = "$($site.Key)\Environment"; DotnetHostName = 'dotnet.cmd' }
+New-Item -Path $extra.EnvironmentKeyPath -Force | Out-Null
+New-ItemProperty -LiteralPath $extra.EnvironmentKeyPath -Name 'DOTNET_ROOT' -Value (New-EnvironmentDotnet $site 'machine-root' @($runtime8, $runtime10Preview)) -PropertyType String | Out-Null
+$r = Invoke-Runbook $site -Extra $extra
+Check 'DOTNET_ROOT in the machine environment without .NET 10: fails naming the variable' ($null -ne $r.Error -and "$($r.Error)" -like '*chosen by DOTNET_ROOT in the machine environment*' -and "$($r.Error)" -like '*release .NET 10 runtime*') "$($r.Error)"
+Check 'DOTNET_ROOT in the machine environment without .NET 10: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $typical) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$site = New-Site $typical -Runtimes @($runtime8)
+$extra = @{ EnvironmentKeyPath = "$($site.Key)\Environment"; DotnetHostName = 'dotnet.cmd' }
+New-Item -Path $extra.EnvironmentKeyPath -Force | Out-Null
+New-ItemProperty -LiteralPath $extra.EnvironmentKeyPath -Name 'DOTNET_ROOT_X64' -Value (New-EnvironmentDotnet $site 'machine-root' @($runtime10)) -PropertyType String | Out-Null
+$env:DOTNET_ROOT = New-EnvironmentDotnet $site 'process-root' @($runtime10)
+$r = Invoke-Runbook $site -Extra $extra
+$env:DOTNET_ROOT = $null
+Assert-Bytes 'Both environments choose a host with .NET 10 (the default host without it is not consulted): legacy retired' $typicalAfter ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Remove-Site $site
+$site = New-Site $typical -Runtimes @($runtime8)
+$extra = @{ EnvironmentKeyPath = "$($site.Key)\Environment"; DotnetHostName = 'dotnet.cmd' }
+New-Item -Path $extra.EnvironmentKeyPath -Force | Out-Null
+$env:DOTNET_ROOT = New-EnvironmentDotnet $site 'process-root' @($runtime10)
+$r = Invoke-Runbook $site -Extra $extra
+$env:DOTNET_ROOT = $null
+Check 'DOTNET_ROOT in this process only: the machine environment falls back to the default host, which fails' ($null -ne $r.Error -and "$($r.Error)" -like '*no DOTNET_ROOT variable in the machine environment*' -and "$($r.Error)" -like '*.NET 10 runtime*') "$($r.Error)"
+Remove-Site $site
+$site = New-Site $typical
+$extra = @{ EnvironmentKeyPath = "$($site.Key)\Environment"; DotnetHostName = 'dotnet.cmd' }
+New-Item -Path $extra.EnvironmentKeyPath -Force | Out-Null
+$env:DOTNET_ROOT_X64 = Join-Path $site.Dir 'no-such-folder'
+$r = Invoke-Runbook $site -Extra $extra
+$env:DOTNET_ROOT_X64 = $null
+Assert-Bytes 'DOTNET_ROOT_X64 naming a missing folder: skipped as the apphost skips it, legacy retired' $typicalAfter ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
 # 6. The new worker already active beside legacy: the Control Program stops by window title, which
@@ -571,13 +679,21 @@ $r = Invoke-Runbook $site
 Assert-Bytes 'Indented header before the real one: skipped, legacy line under the real header commented out' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
-# 8. A UTF-8 BOM is kept and none is added.
+# 8. A UTF-8 BOM before a [System] header on the first line hides that section from
+#    GetPrivateProfileString, the call the worker reads TenantName with, so it is refused before the
+#    stop. With a blank line first the call reads the section, and the BOM is kept and none is added.
 $bom = [byte[]](0xEF, 0xBB, 0xBF)
 $in = ConvertTo-Bytes (@($bom) + @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF))
-$expected = ConvertTo-Bytes (@($bom) + @('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF))
 $site = New-Site $in
 $r = Invoke-Runbook $site
-Assert-Bytes 'UTF-8 BOM kept' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
+Check 'UTF-8 BOM before the first header: refused, the worker would find no TenantName' ($null -ne $r.Error -and "$($r.Error)" -like '*byte order mark*' -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'UTF-8 BOM before the first header: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$in = ConvertTo-Bytes (@($bom) + @($CRLF, '[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF))
+$expected = ConvertTo-Bytes (@($bom) + @($CRLF, '[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, '[System Services]', $CRLF, ";$legacyLine", $CRLF))
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Assert-Bytes 'UTF-8 BOM with a blank first line: accepted and kept' $expected ([PSCustomObject]@{ Bytes = [System.IO.File]::ReadAllBytes($site.Inf); Error = $r.Error })
 Remove-Site $site
 
 # 9. -WhatIf: every check runs, nothing is stopped, written or reloaded.
@@ -688,7 +804,7 @@ function Invoke-Child {
     # Windows PowerShell turns the child's stderr into a terminating error under Stop; the exit code
     # and output are what this test reads.
     $ErrorActionPreference = 'Continue'
-    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -ServerName 'TESTSRV' -StopTimeoutSeconds 20 -Confirm 2>&1 }
+    try { $output = $Answers | & $exe -NoProfile -File $scriptPath -InfPath $Site.Inf -ServicesManagerPath $Site.Services -ControlPanelPath $Site.Control -DotnetPath $Site.Dotnet -MutexName $Site.Mutex -ServerName 'TESTSRV' -SynthesysKeyPath $Site.Key -StopTimeoutSeconds 20 -Confirm 2>&1 }
     finally { $ErrorActionPreference = 'Stop' }
     return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = @($output | ForEach-Object { "$_" }) }
 }
@@ -829,6 +945,7 @@ Remove-Site $site
 if (Test-Path -Path $registryRoot) {
     if ((Get-ChildItem -Path $registryRoot).Count -eq 0) { Remove-Item -Path $registryRoot -Force }
 }
+foreach ($name in $savedDotnetRoots.Keys) { [Environment]::SetEnvironmentVariable($name, $savedDotnetRoots[$name]) }
 
 Write-Host ""
 Write-Host "$script:passes passed, $script:failures failed"
