@@ -26,6 +26,11 @@
       - [CallLogger] BulkPacks, when set, is a whole number. Both CallLoggers int.Parse it as they
         start, so a running legacy does not show a later bad edit until it is restarted; retiring it
         on that value would leave the new worker unable to start and legacy unable to come back.
+      - The other [CallLogger] values a restarted CallLogger would fail on, old or new alike: a
+        parsed MaxParallelMove of 0 or below -1 (history forwarding and lock-timeout retries stop),
+        a parsed HistoryTimePeriodSeconds below 1 (history forwarded once or never), a
+        BulkLockTimeout that is not a whole number of -1 or more (every bulk insert fails and every
+        batch goes to Bad). A value that does not parse keeps the default and is accepted.
       - [System] TenantName is set, non-blank and plain ASCII. The worker's PhUtilDotNetCore refuses
         to start otherwise (ENG-1133), which would leave the tenant with no CallLogger at all.
       - [System] Server names this machine as the primary Synthesys server: upper-cased, it starts
@@ -927,15 +932,62 @@ else { Write-Host "[CallLogger] InsertMethod is $insertMethod." }
 #     (1); an empty value is not (GetPrivateProfileString returns it as empty, which does not parse).
 #     Read as the worker reads it (quotes and surrounding blanks removed) and judged as int.Parse
 #     judges it: optional sign, digits, surrounding whitespace, within Int32.
-$bulkPacks = $null
-if ($null -ne $callLoggerSection) { $bulkPacks = Get-SectionValue $lines $callLoggerSection 'BulkPacks' }
+function Test-WholeNumber([string]$Text, [ref]$Value) {
+    # Whether int.Parse / int.TryParse accept $Text (NumberStyles.Integer: surrounding whitespace,
+    # an optional sign, digits, within Int32), with the number in $Value when they do.
+    if ($Text -notmatch '^[\t\n\v\f\r ]*[+-]?[0-9]+[\t\n\v\f\r ]*$') { return $false }
+    $parsed = 0
+    if (-not [int]::TryParse($Text.Trim([char[]]"`t`n`v`f`r "), [ref]$parsed)) { return $false }
+    $Value.Value = $parsed
+    return $true
+}
+function Get-CallLoggerValue([string]$Key) {
+    if ($null -eq $callLoggerSection) { return $null }
+    return Get-SectionValue $lines $callLoggerSection $Key
+}
+$bulkPacks = Get-CallLoggerValue 'BulkPacks'
 if ($null -ne $bulkPacks) {
     $parsed = 0
-    $whole = $bulkPacks -match '^[\t\n\v\f\r ]*[+-]?[0-9]+[\t\n\v\f\r ]*$'
-    if (-not $whole -or -not [int]::TryParse($bulkPacks.Trim([char[]]"`t`n`v`f`r "), [ref]$parsed)) {
+    if (-not (Test-WholeNumber $bulkPacks ([ref]$parsed))) {
         throw "[CallLogger] BulkPacks is '$bulkPacks' in $infFile, which is not a whole number. The new statistics worker and the legacy CallLogger both refuse to start on it (int.Parse), so retiring legacy now would leave this tenant with no CallLogger that can start. Correct the value (or remove the line for the default of 1), then run this runbook again. Nothing was changed."
     }
     Write-Host "[CallLogger] BulkPacks is $parsed."
+}
+
+# 1c. The other [CallLogger] values a restarted CallLogger would fail on, old or new alike, since the
+#     port keeps legacy's handling. A value that does not parse keeps the default and is fine; one
+#     that parses but is out of range is not:
+#     - MaxParallelMove of 0 or below -1 (int.TryParse, then ParallelOptions.MaxDegreeOfParallelism,
+#       which takes -1 or a positive number): the history-forwarding step throws on every tick from
+#       then on, so .history files are never forwarded and the LockTimeoutExceeded folder is never
+#       retried, while the worker reads Running.
+#     - HistoryTimePeriodSeconds below 1 (int.TryParse, then an equality test against a counter that
+#       starts at 0 and resets to 1): history is forwarded once (0) or never (negative).
+#     - BulkLockTimeout that is not a whole number of -1 or more: it goes into "set lock_timeout {0}"
+#       as text, so every bulk insert fails and every batch goes to Bad, statistics lost while the
+#       worker reads Running. A missing key is the default (60000); an empty value is not.
+#     FilesToHandle is clamped, the [DB] timeouts floored, and a negative LockedCheckEverySeconds or
+#     MinimumLockedRetryMinutes only retries sooner, so those need no check here.
+$maxParallelMove = Get-CallLoggerValue 'MaxParallelMove'
+if ($null -ne $maxParallelMove) {
+    $parsed = 0
+    if ((Test-WholeNumber $maxParallelMove ([ref]$parsed)) -and ($parsed -eq 0 -or $parsed -lt -1)) {
+        throw "[CallLogger] MaxParallelMove is $parsed in $infFile. A CallLogger started on it, legacy or new, fails its history-forwarding step on every tick (MaxDegreeOfParallelism takes -1 or a positive number), so .history files would never be forwarded and LockTimeoutExceeded never retried while the worker reads Running. Set it to -1 or a positive number (or remove the line for the default of 1), then run this runbook again. Nothing was changed."
+    }
+}
+$historyPeriod = Get-CallLoggerValue 'HistoryTimePeriodSeconds'
+if ($null -ne $historyPeriod) {
+    $parsed = 0
+    if ((Test-WholeNumber $historyPeriod ([ref]$parsed)) -and $parsed -lt 1) {
+        throw "[CallLogger] HistoryTimePeriodSeconds is $parsed in $infFile. A CallLogger started on it, legacy or new, forwards .history files once (0) or never (below 0), since the period is matched against a counter that starts at 0 and resets to 1. Set it to a positive number of seconds (or remove the line for the default of 10), then run this runbook again. Nothing was changed."
+    }
+}
+$bulkLockTimeout = Get-CallLoggerValue 'BulkLockTimeout'
+if ($null -ne $bulkLockTimeout) {
+    $parsed = 0
+    if ($bulkLockTimeout -notmatch '^-?[0-9]+$' -or -not (Test-WholeNumber $bulkLockTimeout ([ref]$parsed)) -or $parsed -lt -1) {
+        throw "[CallLogger] BulkLockTimeout is '$bulkLockTimeout' in $infFile, which is not a whole number of milliseconds (-1 or more). Both CallLoggers put it into SET LOCK_TIMEOUT as text, so every bulk insert would fail and every batch would go to Bad, with statistics lost while the worker reads Running. Correct the value (or remove the line for the default of 60000), then run this runbook again. Nothing was changed."
+    }
 }
 
 # 2. The new worker's PhUtilDotNetCore refuses to start without a plain-ASCII TenantName (ENG-1133).

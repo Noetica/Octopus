@@ -387,6 +387,30 @@ foreach ($case in @('BulkPacks=4', 'BulkPacks =  12 ', 'BulkPacks=+2', 'BulkPack
     Remove-Site $site
 }
 
+# 3c. The other [CallLogger] values a restarted CallLogger fails on: a parsed MaxParallelMove of 0 or
+#     below -1, a parsed HistoryTimePeriodSeconds below 1, a BulkLockTimeout that is not a whole
+#     number of -1 or more (empty included). A value that does not parse keeps the default and is
+#     accepted, as are the edges the worker takes (-1 for both, 0 for the lock timeout, quotes).
+foreach ($case in @(@{ Line = 'MaxParallelMove=0'; Text = '*MaxParallelMove is 0*' }, @{ Line = 'MaxParallelMove=-2'; Text = '*MaxParallelMove is -2*' },
+        @{ Line = 'HistoryTimePeriodSeconds=0'; Text = '*HistoryTimePeriodSeconds is 0*' }, @{ Line = 'HistoryTimePeriodSeconds = -5'; Text = '*HistoryTimePeriodSeconds is -5*' },
+        @{ Line = 'BulkLockTimeout='; Text = "*BulkLockTimeout is ''*" }, @{ Line = 'BulkLockTimeout=abc'; Text = "*BulkLockTimeout is 'abc'*" },
+        @{ Line = 'BulkLockTimeout=-2'; Text = "*BulkLockTimeout is '-2'*" }, @{ Line = 'BulkLockTimeout=1.5'; Text = "*BulkLockTimeout is '1.5'*" })) {
+    $in = New-Inf $systemLines @($case.Line) @($legacyLine)
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "Setting refused ($($case.Line)): fails naming the value" ($null -ne $r.Error -and "$($r.Error)" -like $case.Text -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+    Check "Setting refused ($($case.Line)): INF unchanged, nothing requested" ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+    Remove-Site $site
+}
+foreach ($case in @('MaxParallelMove=-1', 'MaxParallelMove=4', 'MaxParallelMove=many', 'HistoryTimePeriodSeconds=1', 'HistoryTimePeriodSeconds=x', 'BulkLockTimeout=-1', 'BulkLockTimeout=0', 'BulkLockTimeout="500"')) {
+    $in = New-Inf $systemLines @($case) @($legacyLine)
+    $expected = New-Inf $systemLines @($case) @(";$legacyLine")
+    $site = New-Site $in
+    $r = Invoke-Runbook $site
+    Check "Setting accepted ($case): line commented out" ($null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $expected)) "$($r.Error)"
+    Remove-Site $site
+}
+
 # 4. TenantName: the new worker refuses to start without a plain-ASCII value, so the runbook refuses first.
 $tenantCases = @(
     @{ Label = 'missing key'; Inf = (New-Inf @('HybridDialler=no') $callLoggerLines @($legacyLine)) },
