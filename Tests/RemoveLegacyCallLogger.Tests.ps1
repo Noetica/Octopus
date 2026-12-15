@@ -387,6 +387,15 @@ foreach ($case in @(@('InsertMethod=bulkclass'), @('InsertMethod='), @('InsertMe
     Check "InsertMethod accepted ($label): line commented out" ($null -eq $r.Error -and (Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $expected)) "$($r.Error)"
     Remove-Site $site
 }
+# The value is read as the worker reads it: a first [CallLogger] hidden behind a UTF-8 BOM is not the
+# one GetPrivateProfileString returns, so a later [CallLogger] with BulkFiles is what counts.
+$bom = [byte[]](0xEF, 0xBB, 0xBF)
+$in = ConvertTo-Bytes (@($bom) + @('[CallLogger]', $CRLF, 'InsertMethod=BulkClass', $CRLF, $CRLF, '[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF, '[CallLogger]', $CRLF, 'InsertMethod=BulkFiles', $CRLF, $CRLF, '[System Services]', $CRLF, $legacyLine, $CRLF))
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'InsertMethod read as the worker reads it (BOM-hidden first section, BulkFiles in the second): refused' ($null -ne $r.Error -and "$($r.Error)" -like "*InsertMethod is 'BulkFiles'*" -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'InsertMethod read as the worker reads it: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
 
 # 3b. BulkPacks: both CallLoggers int.Parse it at start-up, so a value that is not a whole number
 #     (an empty one included: GetPrivateProfileString returns it empty, not as the default) is

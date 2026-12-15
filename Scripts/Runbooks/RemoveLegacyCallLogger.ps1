@@ -22,7 +22,9 @@
         refuses such a file, so retiring legacy from it would leave the tenant with no logger.
       - [CallLogger] InsertMethod is unset, blank or BulkClass. The new worker ports only BulkClass
         and refuses to start on any other value, so a tenant set to BulkFiles or InsertStatement
-        keeps the legacy CallLogger: the runbook stops and names the value it found.
+        keeps the legacy CallLogger: the runbook stops and names the value it found. This and
+        every other value the worker reads from the INF is read with GetPrivateProfileString, the
+        call PhUtil uses, so the runbook sees what the worker will see.
       - [CallLogger] BulkPacks, when set, is a whole number. Both CallLoggers int.Parse it as they
         start, so a running legacy does not show a later bad edit until it is restarted; retiring it
         on that value would leave the new worker unable to start and legacy unable to come back.
@@ -987,10 +989,21 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
 
 # --- Checks: nothing is changed if one fails ----------------------------------------------------------
 
+# Every value the worker reads from the INF is read here through GetPrivateProfileString, the call
+# PhUtil reads it with (Read-ProfileValue), not through this runbook's own parser: the two can
+# differ (a UTF-8 byte order mark hides a first-line header from the Windows call, a repeated
+# section is read from the first one it recognises), and what the worker will see is what counts.
+# The parser serves the Control Program's values and the edit itself. A missing key comes back as
+# $missingMarker; an empty value comes back empty, as it does to the worker.
+$missingMarker = '<<not set>>'
+function Get-CallLoggerValue([string]$Key) {
+    $value = Read-ProfileValue 'CallLogger' $Key $missingMarker $infFile
+    if ($value -ceq $missingMarker) { return $null }
+    return $value
+}
+
 # 1. Only a BulkClass tenant is cut over. Legacy treats an unset or blank value as BulkClass.
-$insertMethod = $null
-$callLoggerSection = Find-Section $lines 'CallLogger'
-if ($null -ne $callLoggerSection) { $insertMethod = Get-SectionValue $lines $callLoggerSection 'InsertMethod' }
+$insertMethod = Get-CallLoggerValue 'InsertMethod'
 if (-not [string]::IsNullOrEmpty($insertMethod) -and -not [string]::Equals($insertMethod, 'BulkClass', [StringComparison]::OrdinalIgnoreCase)) {
     throw "[CallLogger] InsertMethod is '$insertMethod' in $infFile. The new statistics worker ports only BulkClass and refuses to start on any other value, so this tenant keeps the legacy CallLogger. Nothing was changed."
 }
@@ -1013,10 +1026,6 @@ function Test-WholeNumber([string]$Text, [ref]$Value) {
     if (-not [int]::TryParse($Text.Trim([char[]]"`t`n`v`f`r "), [ref]$parsed)) { return $false }
     $Value.Value = $parsed
     return $true
-}
-function Get-CallLoggerValue([string]$Key) {
-    if ($null -eq $callLoggerSection) { return $null }
-    return Get-SectionValue $lines $callLoggerSection $Key
 }
 $bulkPacks = Get-CallLoggerValue 'BulkPacks'
 if ($null -ne $bulkPacks) {
@@ -1079,6 +1088,9 @@ if ($tenantName -match '[^\x20-\x7E]') {
 $tenantSeen = Read-ProfileValue 'System' 'TenantName' '' $infFile
 if ([string]::IsNullOrWhiteSpace($tenantSeen)) {
     throw "[System] TenantName is in the text of $infFile, but GetPrivateProfileString, the Windows call the new statistics worker reads it with (PhUtil), returns none: a UTF-8 byte order mark before a [System] header on the first line hides that section from it. The worker would refuse to start (ENG-1133), leaving this tenant with no CallLogger. Save the file without the byte order mark, or put a blank line before the header, then run this runbook again. Nothing was changed."
+}
+if ($tenantSeen -match '[^\x20-\x7E]') {
+    throw "[System] TenantName as the new statistics worker reads it from $infFile is not plain ASCII. The worker refuses to start on it (ENG-1133). Correct it, then run this runbook again. Nothing was changed."
 }
 Write-Host "[System] TenantName is $tenantName."
 
@@ -1144,7 +1156,6 @@ if ($read -ne $fileBytes.Length -or ([Convert]::ToBase64String($workerBytes) -cn
 Write-Host "The worker's INF, $workerInf, is the file being edited."
 $registryParts = $registryServer.Split([char[]]'\', 4)
 $registryHost = if ($registryParts.Count -gt 2) { $registryParts[2] } else { '' }
-$missingMarker = '<<LocalServerPath not set>>'
 if ($registryHost -ceq $ServerName) {
     $localServerPath = Read-ProfileValue 'System' 'LocalServerPath' $missingMarker $infFile
     if ($localServerPath -ceq $missingMarker) {
