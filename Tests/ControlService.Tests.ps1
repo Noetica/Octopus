@@ -29,6 +29,7 @@ New-Item -ItemType Directory -Path $tempDir | Out-Null
 $previousTentacleHome = $env:TentacleHome
 $env:TentacleHome = $tempDir
 $serviceId = '6f1c2b3a-1111-4111-8111-000000000001'
+$siblingId = '6f1c2b3a-2222-4222-8222-000000000002'
 
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'Scripts\utils\control-service.ps1') 6>$null
 # Shorter than a deploy's, so the failing cases finish quickly.
@@ -110,6 +111,9 @@ function Invoke-Case {
     New-Item -Path $script:controlPanel -Force | Out-Null
     New-Item -Path $script:serviceManager -Force | Out-Null
     New-ItemProperty -LiteralPath $script:serviceManager -Name $serviceId -Value "PredictiveDialler,Dialler,StartPredictiveDialler.bat,30,$Status" | Out-Null
+    # A second service whose description mentions the target's name. The helper selects a service by
+    # its name, the first field, so this one must never be started or stopped on the target's behalf.
+    New-ItemProperty -LiteralPath $script:serviceManager -Name $siblingId -Value 'HistoryLogger,History from PredictiveDialler,HistoryLogger.exe,40,Running' | Out-Null
     $log = Join-Path $tempDir ([guid]::NewGuid().ToString('N') + '.log')
     $job = Start-FakeControlProgram $Behaviour $script:controlPanel $script:serviceManager $log
     $err = $null
@@ -145,6 +149,7 @@ function Invoke-Case {
         Error = $err; Status = $value.Split(',')[-1]
         Starts = @($requests | Where-Object { $_ -eq "Start:$serviceId" }).Count
         Stops = @($requests | Where-Object { $_ -eq "Stop:$serviceId" }).Count
+        SiblingRequests = @($requests | Where-Object { $_ -like "*:$siblingId" }).Count
         Text = "error: $err; requests: $($requests -join ' | '); status: $($value.Split(',')[-1])"
     }
 }
@@ -154,6 +159,7 @@ try {
 
     $r = Invoke-Case
     Check 'Start: one request, finishes Running' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
+    Check 'Start: a service whose description names the target is left alone' ($r.SiblingRequests -eq 0) $r.Text
 
     $r = Invoke-Case -Behaviour 'SlowStatus'
     Check 'Status still reads Stopped after the start: no second request, finishes Running' ($null -eq $r.Error -and $r.Starts -eq 1 -and $r.Status -eq 'Running') $r.Text
@@ -199,6 +205,7 @@ try {
 
     $r = Invoke-Case -Status 'Running' -Operation 'Stop'
     Check 'Stop: finishes Stopped' ($null -eq $r.Error -and $r.Stops -ge 1 -and $r.Status -eq 'Stopped') $r.Text
+    Check 'Stop: a service whose description names the target is left alone' ($r.SiblingRequests -eq 0) $r.Text
 }
 finally {
     $env:TentacleHome = $previousTentacleHome
