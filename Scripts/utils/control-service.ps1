@@ -193,7 +193,7 @@ function Assert-TargetStatus {
     # Get the item from registry again to check the status
     $check = Get-ItemProperty -Path $script:serviceManager |
         ForEach-Object { $_.PSObject.Properties } |
-            Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target.Name }
+            Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target.Name.Trim() }
 
             # Split the value string, select first and last items (name, status)
     $script:logger.Log('Info', "Checking target - $($check.Value.Split(',')[0..-1] | ConvertTo-Json -Compress)")
@@ -215,7 +215,7 @@ function Assert-TargetStatusChanging {
     # Get the item from registry again to check the status
     $check = Get-ItemProperty -Path $script:serviceManager |
         ForEach-Object { $_.PSObject.Properties } |
-            Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target.Name }
+            Where-Object { ([string]$_.Value).Split(',')[0].Trim() -eq $target.Name.Trim() }
 
             # Split the value string, select first and last items (name, status)
     $script:logger.Log('Info', "Checking target - $($check.Value.Split(',')[0..-1] | ConvertTo-Json -Compress)")
