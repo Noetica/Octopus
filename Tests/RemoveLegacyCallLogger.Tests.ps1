@@ -458,6 +458,32 @@ foreach ($case in @(@{ Server = 'TESTSRV'; Line = $legacyLine; Fails = $true }, 
     Remove-Site $site
 }
 
+# 6c. A third program under the CallLogger name in this machine's own server section, not yet in the
+#     Control Program's list (the section was edited after the last reload): the reload would load it
+#     and the deploy would refuse the duplicate name, so it is refused on a live tenant (before the
+#     stop) and on a retired one (not a completed cutover). A single server is enough (NoServers=1).
+#     The same line in another listed server's section loads on that server only and is ignored.
+$conflictText = '*Another program is registered under the service name CallLogger in [[]TESTSRV System Services[]]*Other.bat,CallLogger,Alternate,30*'
+$in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF) + $serversLines + @('[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, '[TESTSRV System Services]', $CRLF, $otherNamedLine, $CRLF))
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check 'Third CallLogger-named service in this server section, live tenant: refused naming it' ($null -ne $r.Error -and "$($r.Error)" -like $conflictText -and "$($r.Error)" -like '*Nothing was changed*') "$($r.Error)"
+Check 'Third CallLogger-named service in this server section, live tenant: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF) + $serversLines + @('[System Services]', $CRLF, ";$legacyLine", $CRLF, $newLine, $CRLF, $CRLF, '[TESTSRV System Services]', $CRLF, $otherNamedLine, $CRLF))
+$site = New-Site $in -Services @{ $newId = $newValue; $otherId = $otherValue }
+$heldByTest = New-Object System.Threading.Mutex($false, $site.Mutex)
+$r = Invoke-Runbook $site -Mutex None -NoControlProgram
+$heldByTest.Dispose()
+Check 'Third CallLogger-named service in this server section, retired tenant: refused, not a completed cutover' ($null -ne $r.Error -and "$($r.Error)" -like $conflictText) "$($r.Error)"
+Check 'Third CallLogger-named service in this server section, retired tenant: INF unchanged, nothing requested' ((Test-SameBytes ([System.IO.File]::ReadAllBytes($site.Inf)) $in) -and (Get-Requests $site).Count -eq 0)
+Remove-Site $site
+$in = ConvertTo-Bytes (@('[System]', $CRLF, 'TenantName=Contoso', $CRLF, $serverLine, $CRLF, $CRLF) + $twoServersLines + @('[System Services]', $CRLF, $legacyLine, $CRLF, $CRLF, '[OTHERSRV System Services]', $CRLF, $otherNamedLine, $CRLF))
+$site = New-Site $in
+$r = Invoke-Runbook $site
+Check "Third CallLogger-named service in another server's section: ignored, legacy retired" ($null -eq $r.Error -and ((Get-Requests $site) -join '|') -eq "Stop:$legacyId|ReloadServices") "$($r.Error)"
+Remove-Site $site
+
 # 7. The legacy executable given with a folder, in a file with LF endings, a Windows-1252 byte and
 #    no final newline: only that line changes.
 $in = ConvertTo-Bytes @('[System]', $LF, 'TenantName=Contoso', $LF, $serverLine, $LF, 'Note=Caf', $eAcute, $LF, '[System Services]', $LF,

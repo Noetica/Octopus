@@ -58,6 +58,9 @@
         spells it, and no other, so exactly those spellings are checked. On this machine such a
         line would start CallLogger again on the next reload; on another server it is a CallLogger
         this runbook cannot stop, which would go on reading the same spool beside the new worker.
+        This machine's section is also checked for a third program under the CallLogger name, as
+        [System Services] is: the reload this runbook requests would load it, and the deploy would
+        then refuse the duplicate name, leaving the tenant with no logger.
         Either is refused with the server and section named.
       - The INF can be replaced: it is not read-only and has no other name (hard link). The INF
         writer refuses both, so they are checked before legacy is stopped rather than after.
@@ -1069,12 +1072,26 @@ for ($n = 1; $n -le $serverCount; $n++) {
 foreach ($spelling in $serverSpellings) {
     $serverSection = Find-ServicesSection $cpLines "$spelling $servicesSection"
     if ($null -eq $serverSection) { continue }
+    $thisMachine = [string]::Equals($spelling, $ServerName, [StringComparison]::OrdinalIgnoreCase)
     foreach ($executable in @($legacyExecutable, $newExecutable)) {
         if (@(Get-ServiceLines $cpLines $serverSection $executable).Count -eq 0) { continue }
-        if ([string]::Equals($spelling, $ServerName, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($thisMachine) {
             throw "[$spelling $servicesSection] in $infFile has an active $executable line. This runbook edits only [$servicesSection], and a server-specific entry would start CallLogger again on the next reload. Comment that line out or move it to [$servicesSection] by hand, reload the services, then run this runbook again. Nothing was changed."
         }
         throw "[$spelling $servicesSection] in $infFile has an active $executable line: the Control Program on $spelling runs a CallLogger of its own, which this runbook cannot stop from here and which would go on reading the same spool beside the new worker. Comment that line out and reload the services on $spelling by hand, then run this runbook again. Nothing was changed."
+    }
+    # A third program under the CallLogger name in this machine's own section is the same name
+    # clash as in [System Services]: the Control Program here loads it on the reload this runbook
+    # requests, and the deploy's registration script then refuses the duplicate name in the service
+    # list, so legacy would be retired with no new worker to follow. It is not yet in the list when
+    # the section was edited after the last reload, which is why the list check above cannot catch
+    # it. Another server's section loads on that server only, so a clash there does not reach the
+    # list the deploy reads on this machine.
+    if (-not $thisMachine) { continue }
+    $sectionConflicts = @(Get-ConflictingNameLines $cpLines $serverSection $serviceName $knownExecutables)
+    if ($sectionConflicts.Count -gt 0) {
+        $what = @($sectionConflicts | ForEach-Object { "line $($_ + 1) of the INF: $($cpLines[$_].Text.Trim($trimChars))" })
+        throw "Another program is registered under the service name $serviceName in [$spelling $servicesSection] of ${infFile}: $($what -join '; '). The Control Program on this machine loads that section on the reload this runbook requests, and the deploy's registration script refuses a second service of that name, so the new worker could not be registered. Comment that line out or rename the service by hand, reload the services, then run this runbook again. Nothing was changed."
     }
 }
 
