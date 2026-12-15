@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
     Tests for Write-InfFileSafely, the staged INF replace in Write-OctopusVariablesToInf.ps1,
-    SetDefaultCountryCode.ps1 and AddTalkdeskBranding.ps1 (DEF-323).
+    SetDefaultCountryCode.ps1, AddTalkdeskBranding.ps1 and RemoveLegacyCallLogger.ps1 (DEF-323).
 
 .DESCRIPTION
-    All three scripts carry an identical copy of the function, so they stay self-contained. This file
+    All four scripts carry an identical copy of the function, so they stay self-contained. This file
     checks the copies match, then loads the function from the writer and tests it. Rare Windows
     replace failures cannot be triggered on demand, so the function takes -ReplaceAction and the
     tests pass a fake that fails in each documented way. One test uses the real File.Replace.
@@ -22,6 +22,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $writerPath = Join-Path $root 'Scripts\Runbooks\Write-OctopusVariablesToInf.ps1'
 $countryPath = Join-Path $root 'Scripts\Runbooks\SetDefaultCountryCode.ps1'
 $brandingPath = Join-Path $root 'Scripts\Runbooks\AddTalkdeskBranding.ps1'
+$retirePath = Join-Path $root 'Scripts\Runbooks\RemoveLegacyCallLogger.ps1'
+$registerPath = Join-Path $root 'Scripts\add-api-to-synthesys-inf.ps1'
 . (Join-Path $PSScriptRoot 'InfTestHelpers.ps1')
 
 function Get-FunctionText {
@@ -100,7 +102,7 @@ foreach ($case in @('writer', 'country code')) {
     Remove-TestDir $dir
 }
 
-# 1. All three scripts carry the same function.
+# 1. Every runbook that edits the INF carries the same function.
 $writerText = Get-FunctionText $writerPath 'Write-InfFileSafely'
 $countryText = Get-FunctionText $countryPath 'Write-InfFileSafely'
 if ($null -eq $writerText -or $null -eq $countryText) {
@@ -114,6 +116,12 @@ else { Fail 'Both scripts carry an identical Write-InfFileSafely' 'The two copie
 $brandingText = Get-FunctionText $brandingPath 'Write-InfFileSafely'
 if ($writerText -ceq $brandingText) { Pass 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' }
 else { Fail 'AddTalkdeskBranding.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
+$retireText = Get-FunctionText $retirePath 'Write-InfFileSafely'
+if ($writerText -ceq $retireText) { Pass 'RemoveLegacyCallLogger.ps1 carries an identical Write-InfFileSafely' }
+else { Fail 'RemoveLegacyCallLogger.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
+$registerText = Get-FunctionText $registerPath 'Write-InfFileSafely'
+if ($writerText -ceq $registerText) { Pass 'add-api-to-synthesys-inf.ps1 carries an identical Write-InfFileSafely' }
+else { Fail 'add-api-to-synthesys-inf.ps1 carries an identical Write-InfFileSafely' 'Its copy differs from the writer''s, or is missing.' }
 
 . ([scriptblock]::Create($writerText))
 
