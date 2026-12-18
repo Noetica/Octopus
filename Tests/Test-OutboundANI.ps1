@@ -470,6 +470,37 @@ $script:campaigns.Clear()
 $script:restarts = @()
 Invoke-TestConfiguration
 $written = [IO.File]::ReadAllText($path,$latin)
+function Test-PendingProviderUrl {
+    # Simulate an already-enabled tenant with the approved URL still cached.
+    # A key rotation followed by failed validation must never reach a restart
+    # that would load an unapproved URL from the old bytes during rollback.
+    $testPath = Join-Path $dir 'pending-provider.inf'
+    $approved = $vars['OutboundANI.ServiceURL']
+    $inputs = $vars.Clone()
+    $inputs['OutboundANI.ApiKey'] = 'DummyRotation'
+    $state = @{Cached=$approved;Restarts=0;Writes=0}
+    function Restart-ManagedApi($Name) {
+        $state.Restarts++
+        $state.Cached = (Get-Settings ([IO.File]::ReadAllBytes($testPath))).OutboundANI.ServiceURL
+    }
+    function Save-AniBackup { $state.Writes++ }
+    function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
+        if (!$DirectOnly) { throw 'Forced final validation failure.' }
+    }
+    foreach ($pendingUrl in 'https://staging.invalid/assignment/batch',"${approved}?different=1",$approved.ToUpperInvariant()) {
+        $original = $latin.GetBytes($written.Replace($approved,$pendingUrl))
+        [IO.File]::WriteAllBytes($testPath,$original)
+        Assert-Rejected {
+            $rotation = New-AniPlan $inputs $original
+            Invoke-AniConfiguration $testPath $rotation $original
+        } 'Unapproved existing OutboundANI ServiceURL'
+        Assert-True ($state.Writes -eq 0 -and $state.Restarts -eq 0 -and $state.Cached -ceq $approved -and
+            [Linq.Enumerable]::SequenceEqual($original,[IO.File]::ReadAllBytes($testPath))) 'pending provider URL blocks before backup, write and restart'
+    }
+    $blankUrl = New-AniPlan $inputs ($latin.GetBytes($written.Replace($approved,'')))
+    Assert-True ($blankUrl.Values['OutboundANI|ServiceURL'] -ceq $approved) 'blank provider URL can be initialized'
+}
+Test-PendingProviderUrl
 function Test-AniFirstPing([switch]$FailRecovery) {
     # Rotate an existing key. Exercise the real ping retry loop on both the
     # forward restart and the recovery restart after a final health failure.

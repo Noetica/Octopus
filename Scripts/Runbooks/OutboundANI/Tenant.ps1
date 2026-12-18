@@ -284,9 +284,18 @@ function Confirm-AniRegistration($Plan) {
 function New-AniPlan($Vars, [byte[]]$Bytes) {
     $name = $Vars['Octopus.Deployment.Tenant.Name']
     $url = $Vars['OutboundANI.ServiceURL']
-    if ($url -cne 'https://api.outboundiq.cloud/assignment/batch') { throw 'Require the approved HTTPS OutboundIQ batch endpoint.' }
+    if (![string]::Equals($url,'https://api.outboundiq.cloud/assignment/batch',[StringComparison]::Ordinal)) {
+        throw 'Require the approved HTTPS OutboundIQ batch endpoint.'
+    }
     $key = Get-AniProviderKey $Vars
     $inf = Get-Settings $Bytes
+    # Recovery restarts ANI with the original file. A pending URL edit there
+    # could otherwise become the destination for customer numbers and the key.
+    $existingUrl = $inf.OutboundANI.ServiceURL
+    if (![string]::IsNullOrWhiteSpace($existingUrl) -and
+        ![string]::Equals($existingUrl,$url,[StringComparison]::Ordinal)) {
+        throw 'Unapproved existing OutboundANI ServiceURL. Reconcile the provider endpoint separately before retrying.'
+    }
     if (!$inf.System -or !$inf.Predictive) { throw 'Missing [System] or [Predictive] in the target INF.' }
     # Octopus display names and tenant identifiers need not be the same.
     if ($inf.System.TenantName -and $inf.System.TenantName -notin @($name,$Vars['Tenant.Tenant'])) {
