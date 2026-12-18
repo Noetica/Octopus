@@ -246,11 +246,22 @@ Assert-True ((Get-TestPlan $fixture.Replace($dncJson,$validJson)).Dnc -ceq 'DoNo
 Assert-Rejected { Get-TestPlan $fixture.Replace('"DoNotCall"','"Do\u0000NotCall"') } 'enabled DNC'
 Assert-Rejected { Get-TestPlan $fixture.Replace('[PredialCheck]','[OtherCheck]') } 'Missing PredialCheck'
 function Test-TargetedRestart {
-    $mockState = @{ Status='Running'; Requests=@(); Starts=0 }
+    $mockState = @{ Status='Running'; Requests=@(); Starts=0; Beat=0; Mode='healthy' }
     $launcher = 'C:\Synthesys\Bin\StartOther.bat'
     function Get-ItemPropertyValue { return "OutboundANIAPI,ANI,$launcher,30,Running" }
     function Start-Sleep {}
-    function Get-ItemProperty { [pscustomobject]@{TOD=1} }
+    function Get-ItemProperty {
+        if ($mockState.Mode -eq 'missing') { return [pscustomobject]@{} }
+        if ($mockState.Mode -ne 'frozen') { $mockState.Beat++ }
+        if ($mockState.Mode -eq 'busy' -or ($mockState.Mode -eq 'late' -and $mockState.Beat -gt 2)) {
+            return [pscustomobject]@{TOD=$mockState.Beat;Request='Another request'}
+        }
+        if ($mockState.Requests.Count -and $mockState.Mode -eq 'pending') {
+            return [pscustomobject]@{TOD=42;Request=$mockState.Requests[-1]}
+        }
+        if ($mockState.Requests.Count -and $mockState.Mode -eq 'taken') { return [pscustomobject]@{TOD=42} }
+        return [pscustomobject]@{TOD=$mockState.Beat}
+    }
     function New-ItemProperty($Path,$Name,$Value) {
         if ($Name -ne 'Request') { throw 'Wrong control request.' }
         $mockState.Requests += $Value
@@ -282,6 +293,22 @@ function Test-TargetedRestart {
     $launcher = 'C:\Synthesys\Bin\StartOutboundANIAPI.bat'
     Assert-True ((Get-ManagedApi 'OutboundANIAPI').UUID -eq 'FAKE-ANI') 'full path to the registered launcher'
     $launcher = 'StartOutboundANIAPI.bat'
+    foreach ($mode in 'missing','frozen','busy','late') {
+        $mockState.Mode = $mode
+        $mockState.Beat = 0
+        Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'heartbeat|request slot'
+        Assert-True (!$mockState.Requests.Count -and !$mockState.Starts) "no stop with $mode Control Program"
+    }
+    foreach ($mode in 'pending','taken') {
+        $mockState.Mode = $mode
+        Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Unconfirmed Stop:FAKE-ANI.*Control Program'
+        Assert-Rejected { Restart-AniComponent 'OutboundANIAPI' @() $path @{} -Recovery } 'Unconfirmed Stop:FAKE-ANI'
+        Assert-True ($mockState.Requests.Count -eq 1 -and !$mockState.Starts) "no duplicate stop or start while $mode"
+        $script:aniOutstandingStop = $null
+        $mockState.Requests = @()
+        $mockState.Status = 'Running'
+    }
+    $mockState.Mode = 'healthy'
     Restart-ManagedApi 'OutboundANIAPI' 42
     Assert-True (($mockState.Requests -join ',') -eq 'Stop:FAKE-ANI' -and $mockState.Starts -eq 1) 'targeted restart'
     $mockState.Stuck = $true
@@ -299,6 +326,12 @@ function Test-TargetedRestart {
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' } 'transitioning'
 }
 Test-TargetedRestart
+$script:testBeat = 0
+function Get-ItemProperty($Path) {
+    if ($Path -ne $script:controlPanel) { throw 'Unexpected Control Program query.' }
+    $script:testBeat++
+    [pscustomobject]@{TOD=$script:testBeat}
+}
 function Test-AniInstallation {
     $good = "$dir\approved\OutboundANIAPI.dll"
     $old = "$dir\previous\OutboundANIAPI.dll"
@@ -598,6 +631,16 @@ function Invoke-TestConfiguration {
     $plan = New-AniPlan $vars $before
     Invoke-AniConfiguration $path $plan $before
 }
+function Test-IdleBeforeWrite {
+    $state = @{Writes=0;Stops=0}
+    function Get-ItemProperty { [pscustomobject]@{TOD=1} }
+    function Save-AniBackup { $state.Writes++ }
+    function Restart-ManagedApi { $state.Stops++ }
+    Assert-Rejected { Invoke-TestConfiguration } 'heartbeat'
+    Assert-True (!$state.Writes -and !$state.Stops -and
+        [Linq.Enumerable]::SequenceEqual($priorBytes,[IO.File]::ReadAllBytes($path))) 'no mutation or service stop on a stale Control Program'
+}
+Test-IdleBeforeWrite
 # The live service names and health stay the same after a pending DNC policy edit.
 $pending = $fixture.Replace('"essential":true','"essential":false')
 [IO.File]::WriteAllBytes($path,$latin.GetBytes($pending))

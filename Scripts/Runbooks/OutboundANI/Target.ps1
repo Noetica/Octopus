@@ -68,7 +68,10 @@ function Invoke-AniTarget($Phase,$Vars,$Packages) {
     }
     if ($Phase -eq 'Preflight') {
         if ($plan.Activate) { $null = Confirm-CheckerBaseline $path }
-        if ($plan.Values.Count) { $null = Get-AniUpdate $plan $path $before }
+        if ($plan.Values.Count) {
+            $null = Get-AniUpdate $plan $path $before
+            Wait-AniControlReady
+        }
         Write-Host "Checks passed. Restart OB ANI: $($plan.RestartAni). Restart checker: $($plan.Activate)."
         return
     }

@@ -5,6 +5,7 @@ $checker = 'http://localhost:8120'
 $aniService = 'OutboundANIAPI'
 $checkService = 'PredialCheckApi'
 $pdService = 'PredictiveDialler'
+$script:aniOutstandingStop = $null
 
 function Get-Settings([byte[]]$Bytes) {
     # Match ASCII key names without transcoding the INF. The writer preserves the original bytes.
@@ -736,23 +737,57 @@ function Start-StoppedAniApi($Name,$Target,[int]$PreviousId) {
     throw "Cannot confirm process exit and a free listener port for stopped $Name."
 }
 
+function Wait-AniControlReady($Stopping,$Service) {
+    # Start-Target requires a changing TOD. The manager removes Request
+    # before acting, so require a fresh idle heartbeat after a stop as well.
+    $seconds = if ($Stopping) { 90 } else { 10 }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $previous = $null
+    for ($read=0; $read -lt 2*$seconds; $read++) {
+        if ($read) { Start-Sleep -Milliseconds 500 }
+        $control = (Get-ItemProperty -Path $script:controlPanel -ErrorAction Stop).PSObject.Properties
+        if ($clock.Elapsed.TotalSeconds -ge $seconds) { break }
+        if ($null -ne $control['Request']) {
+            if (!$Stopping -or $control['Request'].Value -ne "Stop:$($Stopping.UUID)") {
+                throw 'Control Program request slot is busy. Check the pending request before retrying.'
+            }
+            $previous = $null
+            continue
+        }
+        if (!$control['TOD'] -or [string]::IsNullOrWhiteSpace($control['TOD'].Value)) {
+            throw 'Control Program heartbeat (TOD) is missing. Verify the manager version and status.'
+        }
+        $beat = $control['TOD'].Value
+        if ($null -ne $previous -and $beat -ne $previous) {
+            if (!$Stopping) { return }
+            $current = Get-ManagedApi $Service
+            if ($current.UUID -ne $Stopping.UUID) { throw 'Registration changed during stop.' }
+            if ($current.Status -eq 'Stopped') { return $current }
+        }
+        $previous = $beat
+    }
+    if ($Stopping) { throw 'No confirmed stopped status with an idle request slot and fresh heartbeat within 90 seconds.' }
+    throw 'Control Program heartbeat (TOD) did not advance. Verify the manager is responding.'
+}
+
 function Restart-ManagedApi($Name,[int]$PreviousId) {
     $target = Get-ManagedApi $Name
     if ($target.Status -eq 'Running') {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $requested = $false
-        do {
-            if ($timer.Elapsed.TotalSeconds -gt 90) { throw "Timed out stopping $Name." }
-            $control = (Get-ItemProperty -Path $script:controlPanel).PSObject.Properties
-            if (!$requested -and !$control['Request']) {
-                New-ItemProperty -Path $script:controlPanel -Name Request -Value "Stop:$($target.UUID)" -ErrorAction Stop | Out-Null
-                $requested = $true
-            }
-            Start-Sleep -Seconds 1
-            $current = Get-ManagedApi $Name
-            if ($current.UUID -ne $target.UUID) { throw "Registration changed for $Name." }
-        } until ($current.Status -eq 'Stopped')
-        $target = $current
+        Wait-AniControlReady
+        $current = Get-ManagedApi $Name
+        if (!$target.UUID -or $current.UUID -ne $target.UUID -or $current.Status -ne 'Running') {
+            throw "Registration or status changed before stopping $Name."
+        }
+        $control = (Get-ItemProperty -Path $script:controlPanel -ErrorAction Stop).PSObject.Properties
+        if ($null -ne $control['Request']) { throw 'Control Program request slot is busy before stop.' }
+        if (!$control['TOD'] -or [string]::IsNullOrWhiteSpace($control['TOD'].Value)) { throw 'Control Program heartbeat disappeared before stop.' }
+        $request = "Stop:$($target.UUID)"
+        $script:aniOutstandingStop = "Unconfirmed $request for $Name. Check the Control Program request slot and service status. A delayed stop may still execute. Reconcile manually before retrying."
+        try {
+            New-ItemProperty -Path $script:controlPanel -Name Request -Value $request -ErrorAction Stop | Out-Null
+            $target = Wait-AniControlReady -Stopping $target -Service $Name
+            $script:aniOutstandingStop = $null
+        } catch { throw "$script:aniOutstandingStop $($_.Exception.Message)" }
     }
     if ($target.Status -ne 'Stopped') { throw "$Name is transitioning. Review Control Program." }
     Start-StoppedAniApi $Name $target $PreviousId
@@ -785,6 +820,8 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
 }
 
 function Restart-AniComponent($Service,[string[]]$CheckerNames,$Path,$Accounts,[switch]$Recovery) {
+    # Never queue another request while a previous stop may still execute.
+    if ($script:aniOutstandingStop) { throw $script:aniOutstandingStop }
     # Call only under the verified INF read lock, including during rollback.
     # Control Program can report Running before either API has read the INF.
     # Replacement changes the file ID. Resolve paths again under the lock.
@@ -947,10 +984,12 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
                 if (!$plan.Register) {
                     Confirm-AniRegistration $plan
                     if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before cache refresh.' }
+                    Wait-AniControlReady
                     $checkerStarted = Reset-AniCheckerCache $Path $plan $before $accounts
                 }
                 if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before configuration.' }
             }
+            Wait-AniControlReady
             Save-AniBackup $Path $before
             Write-InfFileSafely -Path $Path -Bytes $after -ExpectedBytes $before
             $written = $true
