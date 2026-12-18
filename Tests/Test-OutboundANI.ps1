@@ -100,6 +100,30 @@ foreach ($invalid in '"essential":null','"extraParameter":123','"extraParameter"
 }
 Assert-Rejected { Get-TestPlan $fixture.Replace('}]','},{"name":123,"enabled":false}]') } 'Invalid predial default step'
 Assert-True ((Get-TestPlan $fixture.Replace('"essential":true','"extraParameter":null')).Dnc -eq 'DoNotCall') 'nullable extraParameter'
+$dncJson = '[{"name":"DoNotCall","enabled":true,"essential":true}]'
+foreach ($unsafe in @(
+    '[{"name":"DoNotCall","enabled":true,}]'
+    '[{"name":"DoNotCall","enabled":true},]'
+    "[{'name':'DoNotCall','enabled':true}]"
+    '[{"name":"DoNotCall",/*comment*/"enabled":true}]'
+    '[{"name":"DoNotCall","enabled":"bad","enabled":true}]'
+    '[{"name":"DoNotCall","enabled":true,"essential":null,"essential":false}]'
+    '[{"name":"DoNotCall","enabled":false,"Enabled":true}]'
+    '[{"name":"DoNotCall","enabled":false,"\u0065nabled":true}]'
+    '[{"name":"DoNotCall","enabled":true,"extraParameter":"\uD800"}]'
+    '[{"name":"DoNotCall","enabled":true,"extraParameter":"\uDC00"}]'
+    '[{"name":"DoNotCall","enabled":true,"extraParameter":"\x20"}]'
+    '[{"name":"DoNotCall","enabled":TRUE}]'
+    '[{"name":"DoNotCall","enabled":true,"other":false}]'
+    '[{"name":"DoNotCall","enabled":true}]junk'
+    '[{"name":"DoNotCall","enabled":true},{"name":"Other","enabled":false,}]'
+    ($dncJson + [char]160)
+)) {
+    Assert-Rejected { Get-TestPlan $fixture.Replace($dncJson,$unsafe) } 'Invalid predial default step'
+}
+$validJson = '[ { "Enabled" : true, "Name" : "Do\u004eotCall" }, {"name":"Other","enabled":false,"extraParameter":"\",}\\\/\uD83D\uDE00"} ]'
+Assert-True ((Get-TestPlan $fixture.Replace($dncJson,$validJson)).Dnc -ceq 'DoNotCall') 'strict JSON escapes, casing and multiple steps'
+Assert-Rejected { Get-TestPlan $fixture.Replace('"DoNotCall"','"Do\u0000NotCall"') } 'enabled DNC'
 Assert-Rejected { Get-TestPlan $fixture.Replace('[PredialCheck]','[OtherCheck]') } 'Missing PredialCheck'
 function Test-TargetedRestart {
     $mockState = @{ Status='Running'; Requests=@(); Starts=0 }

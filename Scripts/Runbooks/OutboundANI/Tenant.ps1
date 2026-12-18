@@ -33,7 +33,10 @@ function Get-Settings([byte[]]$Bytes) {
             continue
         }
         $key = $Matches[1]
-        $value = $Matches[2].Trim()
+        # Preserve non-JSON whitespace at the edges of DefaultPipeline for validation.
+        $value = if ($section -eq 'PredialCheck' -and $key -eq 'DefaultPipeline') {
+            $Matches[2].Trim([char[]]" `t")
+        } else { $Matches[2].Trim() }
         if ($section -eq 'System' -and $key -ne 'TenantName') { continue }
         if ($section -eq 'Predictive' -and $key -ne 'OrchestratorUrl') { continue }
         if ($result[$section].ContainsKey($key)) { throw "Duplicate setting in [$section]." }
@@ -103,6 +106,49 @@ function Get-AniProviderKey($Vars) {
     return $value
 }
 
+function Read-PredialDefault([string]$Raw) {
+    # The checker falls back to an empty pipeline on any System.Text.Json error.
+    # Windows PowerShell lacks that library. Parse only the flat PredialPipelineStep
+    # schema, retaining every field instead of letting ConvertFrom-Json hide duplicates.
+    if (!$Raw -or $Raw.Length -ge 1024 -or $Raw[0] -ne '[') { throw 'Unsafe default pipeline.' }
+    $invalid = 'Invalid predial default step. Use strict JSON, unique fields, JSON booleans for enabled and essential, a string name and an optional string extraParameter.'
+    $quoted = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+    $field = "(?<key>$quoted)[ \t]*:[ \t]*(?<value>$quoted|true|false|null)"
+    # \G requires the next object to start exactly where the previous match ended.
+    $object = [regex]::new("\G[ \t]*\{[ \t]*$field(?:[ \t]*,[ \t]*$field)*[ \t]*\}[ \t]*(,|(?<end>\]\z))")
+    $utf8 = [Text.UTF8Encoding]::new($false,$true)
+    $offset = 1
+    do {
+        $match = $object.Match($Raw,$offset)
+        if (!$match.Success) { throw $invalid }
+        $step = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        $keys = $match.Groups['key'].Captures
+        $values = $match.Groups['value'].Captures
+        for ($i = 0; $i -lt $keys.Count; $i++) {
+            # Only JSON escapes were admitted above. Decode before comparing field names.
+            $key = [regex]::Unescape($keys[$i].Value.Substring(1,$keys[$i].Length-2))
+            if ($step.ContainsKey($key) -or $key -cnotmatch '\A[a-zA-Z]+\z' -or
+                $key -notin 'name','enabled','essential','extraParameter') { throw $invalid }
+            $token = $values[$i].Value
+            if ($key -in 'enabled','essential') {
+                if ($token -notin 'true','false') { throw $invalid }
+                $step[$key] = $token -eq 'true'
+            } elseif ($key -eq 'extraParameter' -and $token -eq 'null') {
+                $step[$key] = $null
+            } else {
+                if ($token[0] -ne '"') { throw $invalid }
+                $value = [regex]::Unescape($token.Substring(1,$token.Length-2))
+                # Reject unpaired Unicode surrogates without logging field contents.
+                try { [void]$utf8.GetByteCount($value) } catch { throw $invalid }
+                $step[$key] = $value
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($step.name) -or !$step.ContainsKey('enabled')) { throw $invalid }
+        $step
+        $offset += $match.Length
+    } until ($match.Groups['end'].Success)
+}
+
 function New-AniPlan($Vars, [byte[]]$Bytes) {
     $name = $Vars['Octopus.Deployment.Tenant.Name']
     $url = $Vars['OutboundANI.ServiceURL']
@@ -144,21 +190,7 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     for ($i = 1; $i -le $svc.Count; $i++) {
         if (!$svc.ContainsKey($i)) { throw "Gap at Service$i. Resolve before deploying." }
     }
-    $raw = $check.DefaultPipeline
-    if (!$raw -or $raw.Length -ge 1024 -or $raw -notmatch '^\s*\[') { throw 'Unsafe default pipeline.' }
-    try { $defaultSteps = @(ConvertFrom-Json -InputObject $raw -ErrorAction Stop) }
-    catch { throw 'Review malformed default pipeline before registration.' }
-    foreach ($step in $defaultSteps) {
-        # The checker discards the whole pipeline on a type error. Essential can be omitted but cannot be null.
-        # ConvertFrom-Json can materialise ISO date strings as DateTime.
-        if ($step -isnot [pscustomobject] -or !$step.name -or
-            ($step.name -isnot [string] -and $step.name -isnot [datetime]) -or
-            $step.enabled -isnot [bool] -or
-            ($step.psobject.Properties['essential'] -and $step.essential -isnot [bool]) -or
-            ($null -ne $step.extraParameter -and $step.extraParameter -isnot [string] -and $step.extraParameter -isnot [datetime])) {
-            throw 'Invalid predial default step. Use JSON booleans for enabled and essential, a string name and an optional string extraParameter.'
-        }
-    }
+    $defaultSteps = @(Read-PredialDefault $check.DefaultPipeline)
     $values = @{}
     if (!$registered) {
         if ($svc.Count -ge 100) { throw 'No free ServiceN entry.' }
@@ -173,8 +205,9 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     }
     $register = $values.Count -gt 0
     # Migrated sites can omit Essential. Preserve their current screening policy.
-    $dncs = @($defaultSteps | Where-Object { $_.name -cin 'DncAPI','DoNotCall' -and $_.enabled })
-    if ($dncs.Count -ne 1 -or $names -cnotcontains $dncs[0].name -or $dncs[0].name -eq $registered) {
+    # Match registry keys exactly. PowerShell string comparisons can ignore embedded nulls.
+    $dncs = @($defaultSteps | Where-Object { $_.name -cmatch '\A(?:DncAPI|DoNotCall)\z' -and $_.enabled })
+    if ($dncs.Count -ne 1 -or !$names.Contains($dncs[0].name) -or $dncs[0].name -eq $registered) {
         throw 'Expected one registered, enabled DNC step in the default. Review DeployPredialCheck.'
     }
     $dnc = $dncs[0].name
