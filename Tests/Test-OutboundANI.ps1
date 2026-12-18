@@ -605,6 +605,28 @@ $script:liveNames = @('DoNotCall','OutboundANI')
 $script:restarts=@()
 $script:owners = @()
 [void]$script:lists.Rows.Add($hidden)
+function Test-ExistingRegistrationDrift {
+    $rotation = $vars.Clone()
+    $rotation['OutboundANI.ApiKey'] = 'DummyRotation'
+    $backups = @(Get-ChildItem -LiteralPath $dir -Filter '*.dpapi').Count
+    foreach ($names in @('DoNotCall'),@('DoNotCall','OutboundANI','Unexpected'),@('DoNotCall','outboundani')) {
+        $script:liveNames = $names
+        Assert-Rejected { Invoke-TestConfiguration } 'registrations differ'
+        Assert-Rejected {
+            $before = [IO.File]::ReadAllBytes($path)
+            $candidate = New-AniPlan $rotation $before
+            Invoke-AniConfiguration $path $candidate $before
+        } 'registrations differ'
+        Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $written -and
+            @(Get-ChildItem -LiteralPath $dir -Filter '*.dpapi').Count -eq $backups) 'existing registration drift stops before backup, write or restart'
+    }
+    $script:liveNames = @('OutboundANI','DoNotCall')
+    $matched = New-AniPlan $rotation ($latin.GetBytes($written))
+    $script:liveNames += 'Unexpected'
+    Assert-Rejected { Confirm-AniHealth $matched } 'validation failed'
+    $script:liveNames = @('DoNotCall','OutboundANI')
+}
+Test-ExistingRegistrationDrift
 Invoke-TestConfiguration
 Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $written) 'idempotence'
 $vars['OutboundANI.ApiKey']='rotated'
@@ -639,7 +661,9 @@ Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'='dummy'+[char]0x200b
 Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'='fake#value'} } 'quote, semicolon'
 Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'=('x'*1001)} } 'exceeds'
 $vars['OutboundANI.ApiKey']='rotated'
+$script:liveNames = @('DoNotCall','CustomANI')
 $aliasPlan = Get-TestPlan $prior.Replace('Service2=OutboundANI,','Service2=CustomANI,')
+$script:liveNames = @('DoNotCall','OutboundANI')
 Assert-True (!$aliasPlan.Register -and $aliasPlan.Name -ceq 'CustomANI') 'reuse service name'
 $blank = $fixture.Replace('http://localhost:8120/predial/decide','')
 Assert-Rejected { Get-TestPlan $blank } 'OrchestratorUrl'

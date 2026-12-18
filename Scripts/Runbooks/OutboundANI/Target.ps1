@@ -57,11 +57,8 @@ function Invoke-AniTarget($Phase,$Vars,$Packages) {
             throw "$service must be running. Review its Control Program status before retrying."
         }
     }
-    Confirm-DncAvailability $plan.Dnc
-    if ($plan.Register) {
-        foreach ($alias in $plan.ExistingNames) {
-            if ($alias -in 'DncAPI','DoNotCall' -and $alias -cne $plan.Dnc) { Confirm-DncAvailability $alias }
-        }
+    foreach ($alias in $plan.ExistingNames) {
+        if ($alias -in 'DncAPI','DoNotCall') { Confirm-DncAvailability $alias }
     }
     if (!(Test-NetConnection api.outboundiq.cloud -Port 443 -InformationLevel Quiet)) {
         throw 'Check HTTPS egress to api.outboundiq.cloud.'

@@ -277,7 +277,9 @@ public static class AniFileInfo {
 }
 
 function Confirm-AniRegistration($Plan) {
-    Confirm-StoredAniPipelines $Plan.Name
+    # Only a new registration can activate hidden steps. Every run requires
+    # the complete running set to match the pre-change INF, including rotations.
+    if ($Plan.Register) { Confirm-StoredAniPipelines $Plan.Name }
     Confirm-CheckerRegistrations $Plan.ExistingNames
 }
 
@@ -381,7 +383,7 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         RestartAni=($ani -or $register)
         ExistingNames=$names
     }
-    if ($register) { Confirm-AniRegistration $plan }
+    Confirm-AniRegistration $plan
     return $plan
 }
 
@@ -450,15 +452,10 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
             $ping = Invoke-RestMethod "$aniPath/ping" -TimeoutSec 4 -MaximumRedirection 0
             if (!$ping.payload.version -or $ping.payload.name -ne $aniService) { throw 'Missing or unexpected API identity.' }
             if ($DirectOnly) { return }
-            $required = @($Plan.Name,$Plan.Dnc)
-            if ($Plan.Register) {
-                Confirm-CheckerRegistrations ($Plan.ExistingNames + $Plan.Name)
-                $required = @($Plan.ExistingNames | Where-Object { $_ -in 'DncAPI','DoNotCall' }) + $Plan.Name
-            } else {
-                # A key rotation does not reload the checker or apply unrelated pending edits.
-                $names = Invoke-RestMethod "$checker/plugins/names" -TimeoutSec 4 -MaximumRedirection 0
-                if ($names -cnotcontains $Plan.Name -or $names -cnotcontains $Plan.Dnc) { throw 'Missing registration.' }
-            }
+            $expected = $Plan.ExistingNames
+            if ($Plan.Register) { $expected = $expected + $Plan.Name }
+            Confirm-CheckerRegistrations $expected
+            $required = @($Plan.ExistingNames | Where-Object { $_ -in 'DncAPI','DoNotCall' }) + $Plan.Name
             $health = Invoke-RestMethod "$checker/health/services" -TimeoutSec 5 -MaximumRedirection 0
             foreach ($n in $required) {
                 $ok = @($health.services | Where-Object { $_.name -ceq $n -and $_.available -is [bool] -and $_.available })
