@@ -50,6 +50,7 @@ function Invoke-AniTarget($Phase,$Vars,$Packages) {
     if ($path -ne 'C:\Synthesys\Etc\synthesys.inf') { throw 'Review Noetica.Inf. Expected the standard Synthesys INF path.' }
     Confirm-AniPackages $Vars $Packages
     Confirm-PredialMigration $path
+    $null = Get-AniInfOwners $path
     $before = [IO.File]::ReadAllBytes($path)
     $plan = New-AniPlan $Vars $before
     foreach ($service in $aniService,$checkService,$pdService) {

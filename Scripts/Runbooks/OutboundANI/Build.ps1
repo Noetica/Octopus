@@ -15,6 +15,18 @@ $control = $control.Replace($include,$logger)
 $ast = [scriptblock]::Create($writer).Ast
 $swap = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Write-InfFileSafely'},$false).Extent.Text
 if (!$swap) { throw 'Cannot locate shared atomic INF writer.' }
+# Reuse the standalone CallLogger runbook's Windows volume/file-index check.
+# Include only its type declaration and Get-FileIdentity, never its actions.
+$legacy = Get-Content "$root\Runbooks\RemoveLegacyCallLogger.ps1" -Raw
+$statements = [scriptblock]::Create($legacy).Ast.EndBlock.Statements
+$identityType = @($statements | Where-Object {
+    $_ -is [Management.Automation.Language.IfStatementAst] -and
+    $_.Extent.Text.Contains('public static class FileIdentity {')
+})
+$identityFunction = @($statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-FileIdentity'
+})
+if ($identityType.Count -ne 1 -or $identityFunction.Count -ne 1) { throw 'Review the shared Windows file identity helper.' }
 $packages = Get-Content "$PSScriptRoot\Packages.json" -Raw | ConvertFrom-Json
 foreach ($name in 'PredialCheckApi','OutboundANIAPI','PredictiveDialler') {
     if (!$packages.$name.psobject.Properties.Name) { throw "Missing $name in Packages.json." }
@@ -36,6 +48,8 @@ $target = @(
     '$script:appName = "ConfigureOutboundANI"'
     $control
     $swap
+    $identityType[0].Extent.Text
+    $identityFunction[0].Extent.Text
     'function Invoke-InfWriter {'
     $writer.Replace($swap,'')
     '}'

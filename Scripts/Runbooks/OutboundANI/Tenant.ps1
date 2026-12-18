@@ -236,6 +236,73 @@ function Confirm-CheckerRegistrations([string[]]$Expected) {
     if ($remaining.Count) { throw $mismatch }
 }
 
+function Get-AniApiOwner($Service) {
+    $port = if ($Service -eq $aniService) { 8122 } else { 8120 }
+    $owners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop |
+        Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($owners.Count -ne 1 -or $owners[0] -le 0) { throw 'Ambiguous API listener.' }
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $($owners[0])" -ErrorAction Stop
+    if ($process.Name -ne "$Service.exe" -and
+        !($process.Name -eq 'dotnet.exe' -and $process.CommandLine -match ('(?i)(?:^|[\\/"\s])' + [regex]::Escape($Service) + '\.dll(?:$|["\s])'))) {
+        throw 'Unexpected API host.'
+    }
+    $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -notmatch '^S-1-\d+(-\d+)+$') { throw 'Unknown API owner.' }
+    return $owner.Sid
+}
+
+function Get-AniRegistryServer([string]$Sid) {
+    # HKCU means the managed process's user, not the Octopus worker.
+    $hive = $profile = $key = $null
+    try {
+        if ($Sid) {
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users','Registry32')
+            $profile = $hive.OpenSubKey($Sid)
+            if (!$profile) { throw 'Service user profile unavailable.' }
+        } else {
+            $profile = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry32')
+        }
+        $key = $profile.OpenSubKey('SOFTWARE\Noetica\Synthesys')
+        if (!$key) { return $null }
+        $value = $key.GetValue('Server',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $value) { return $null }
+        if ($value -isnot [string] -or $value.Contains('%')) { throw 'Cannot resolve the service account Server value.' }
+        return $value
+    } finally {
+        if ($key) { $key.Dispose() }
+        if ($profile) { $profile.Dispose() }
+        if ($hive) { $hive.Dispose() }
+    }
+}
+
+function Confirm-AniInfIdentity($Path,$Service,[string]$Sid) {
+    try {
+        if (!$Sid) { $Sid = Get-AniApiOwner $Service }
+        $server = Get-AniRegistryServer $Sid
+        if ($null -eq $server) { $server = Get-AniRegistryServer }
+        # LegacyInf concatenates the suffix, so do not repair a missing separator.
+        if ($server -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)' -or !$server.EndsWith('\')) {
+            throw 'Missing or invalid Server path.'
+        }
+        $effective = $server + 'etc\synthesys.inf'
+        $identity = Get-FileIdentity $Path
+        if (!$identity -or $identity -match ':0+$' -or $identity -cne (Get-FileIdentity $effective)) {
+            throw 'Different Windows files.'
+        }
+        return $Sid
+    } catch {
+        throw "Cannot verify the effective PhUtil INF for $Service. Check the listener owner, 32-bit user and machine Server values and share access."
+    }
+}
+
+function Get-AniInfOwners($Path) {
+    $accounts = @{}
+    foreach ($service in $aniService,$checkService) {
+        $accounts[$service] = Confirm-AniInfIdentity $Path $service
+    }
+    return $accounts
+}
+
 function Get-CheckerStartTime {
     # Multiple IPv4/IPv6 sockets are fine only if they have a single owner.
     try {
@@ -486,28 +553,34 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
     }
 }
 
-function Restart-AniComponent($Service,[string[]]$CheckerNames) {
+function Restart-AniComponent($Service,[string[]]$CheckerNames,$Path,$Accounts) {
     # Call only under the verified INF read lock, including during rollback.
     # Control Program can report Running before either API has read the INF.
+    # Replacement changes the file ID. Resolve paths again under the lock.
+    $null = Confirm-AniInfIdentity $Path $Service $Accounts[$Service]
     Restart-ManagedApi $Service
     if ($Service -eq $aniService) {
         # The controller resolves the singleton (and caches URL/key) on first use.
         Confirm-AniHealth -DirectOnly
-        return
-    }
-    # The checker loads its registrations before serving /plugins/names.
-    for ($attempt=1; $attempt -le 12; $attempt++) {
-        try {
-            Confirm-CheckerRegistrations $CheckerNames
-            return
-        } catch {
-            if ($attempt -eq 12) { throw 'PredialCheckApi did not report the expected registrations after restart. Check /plugins/names and the checker logs.' }
-            Start-Sleep -Seconds 3
+    } else {
+        # The checker loads its registrations before serving /plugins/names.
+        for ($attempt=1; $attempt -le 12; $attempt++) {
+            try {
+                Confirm-CheckerRegistrations $CheckerNames
+                break
+            } catch {
+                if ($attempt -eq 12) { throw 'PredialCheckApi did not report the expected registrations after restart. Check /plugins/names and the checker logs.' }
+                Start-Sleep -Seconds 3
+            }
         }
+    }
+    # Confirm the process that actually came up, including its own HKCU.
+    if ((Confirm-AniInfIdentity $Path $Service) -ne $Accounts[$Service]) {
+        throw "The $Service account changed during restart. Verify its configuration."
     }
 }
 
-function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,$Plan) {
+function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,$Plan,$Accounts) {
     # A failed compare-and-replace can mean a competing edit, or another
     # process may already have restored the original. Verify the actual file.
     $report = @()
@@ -532,7 +605,7 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,
         }
         $report += 'Original INF verified.'
         foreach ($service in $Touched) {
-            try { Restart-AniComponent $service $Plan.ExistingNames }
+            try { Restart-AniComponent $service $Plan.ExistingNames $Path $Accounts }
             catch {
                 $manual += $service
                 $report += "Recovery restart failed for $service. $($_.Exception.Message)"
@@ -579,6 +652,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
     $written = $false
     $after = $Before
     try {
+        $accounts = Get-AniInfOwners $Path
         if ($plan.Values.Count) {
             $after = Get-AniUpdate $plan $Path $before
             if ($plan.Register) { $checkerStarted = Confirm-CheckerBaseline $Path }
@@ -590,9 +664,12 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         $action = if ($plan.RestartAni) { "$aniService restart" } else { "$aniService ping" }
         $guard = Open-AniRestartGuard $Path $after $action
         try {
+            foreach ($service in $aniService,$checkService) {
+                $null = Confirm-AniInfIdentity $Path $service $accounts[$service]
+            }
             if ($plan.RestartAni) {
                 $touched += $aniService
-                Restart-AniComponent $aniService
+                Restart-AniComponent $aniService $null $Path $accounts
             } else {
                 Confirm-AniHealth $plan -DirectOnly
             }
@@ -607,10 +684,11 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             $guard = Open-AniRestartGuard $Path $after 'checker restart'
             try {
                 $touched += $checkService
-                Restart-AniComponent $checkService ($plan.ExistingNames + $plan.Name)
+                Restart-AniComponent $checkService ($plan.ExistingNames + $plan.Name) $Path $accounts
             } finally { $guard.Dispose() }
         }
         Confirm-AniHealth $plan
+        $null = Get-AniInfOwners $Path
         if ($written -and ![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {
             throw 'INF changed during service validation.'
         }
@@ -619,7 +697,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         $reason = $_.Exception.Message
         if ($written) {
             Write-Warning 'Configuration failed after writing the INF. Checking rollback and service recovery.'
-            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched -Plan $plan
+            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched -Plan $plan -Accounts $accounts
             $reason += " $recovery"
         }
         throw "OB ANI configuration failed. $reason"

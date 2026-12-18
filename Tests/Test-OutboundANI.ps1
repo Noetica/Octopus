@@ -240,6 +240,61 @@ function Test-TargetedRestart {
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' } 'transitioning'
 }
 Test-TargetedRestart
+function Test-PhUtilIdentity {
+    # Real Windows file IDs, fake API owners and registry values.
+    $primary = "$dir\primary\"
+    $copy = "$dir\copy\"
+    foreach ($root in $primary,$copy) {
+        [void][IO.Directory]::CreateDirectory($root+'etc')
+        [IO.File]::WriteAllText($root+'etc\synthesys.inf','identical')
+    }
+    $local = $primary+'etc\synthesys.inf'
+    $userPaths = @{}
+    $machine = $primary
+    function Get-NetTCPConnection($LocalPort,$State) {
+        if ($LocalPort -notin 8120,8122 -or $State -ne 'Listen') { throw 'Wrong listener query' }
+        [pscustomobject]@{OwningProcess=$LocalPort}
+    }
+    function Get-CimInstance($ClassName,$Filter) {
+        if ($Filter -eq 'ProcessId = 8122') { return @{Name='dotnet.exe';CommandLine='dotnet "C:\Api\OutboundANIAPI.dll"';Id=22} }
+        if ($Filter -eq 'ProcessId = 8120') { return @{Name='PredialCheckApi.exe';Id=20} }
+        throw 'Wrong process query'
+    }
+    function Invoke-CimMethod($InputObject,$MethodName) {
+        if ($MethodName -ne 'GetOwnerSid') { throw 'Wrong owner query' }
+        return @{ReturnValue=0;Sid="S-1-5-$($InputObject.Id)"}
+    }
+    function Get-AniRegistryServer($Sid) {
+        if (!$Sid) { return $machine }
+        return $userPaths[$Sid]
+    }
+    $accounts = Get-AniInfOwners $local
+    Assert-True ($accounts.OutboundANIAPI -eq 'S-1-5-22' -and $accounts.PredialCheckApi -eq 'S-1-5-20') 'both API owners use machine fallback'
+    foreach ($service in $aniService,$checkService) {
+        $userPaths[$accounts[$service]] = $copy
+        Assert-Rejected { Get-AniInfOwners $local } "PhUtil INF for $service"
+        $userPaths.Clear()
+    }
+    $machine = $copy
+    $userPaths['S-1-5-22'] = $primary
+    $userPaths['S-1-5-20'] = $primary
+    Assert-True ((Get-AniInfOwners $local).Count -eq 2) 'per-user settings take precedence'
+    foreach ($bad in '',$primary.TrimEnd('\'),"$dir\missing\") {
+        $userPaths['S-1-5-22'] = $bad
+        Assert-Rejected { Get-AniInfOwners $local } 'PhUtil INF for OutboundANIAPI'
+    }
+    [void][IO.Directory]::CreateDirectory("$dir\alias\etc")
+    $aliasFile = "$dir\alias\etc\synthesys.inf"
+    [void](New-Item -ItemType HardLink -Path $aliasFile -Target $local)
+    $userPaths['S-1-5-22'] = "$dir\alias\"
+    Assert-True ((Get-AniInfOwners $local).Count -eq 2) 'file identity permits alternate path to same file'
+    # Simulate a path alias going stale across a swap (the shared writer itself rejects hard links).
+    [IO.File]::WriteAllText("$dir\stage.inf",'identical')
+    [IO.File]::Replace("$dir\stage.inf",$local,"$dir\previous.inf")
+    Assert-Rejected { Get-AniInfOwners $local } 'PhUtil INF for OutboundANIAPI'
+}
+Test-PhUtilIdentity
+function Confirm-AniInfIdentity($Path,$Service,$Sid) { return 'S-1-5-18' }
 function Get-ManagedApi($Name) { @{Status='Running'} }
 $script:owners = @(42,42)
 $script:hostNameForTest = 'PredialCheckApi'
@@ -524,6 +579,27 @@ $script:campaigns.Clear()
 $script:restarts = @()
 Invoke-TestConfiguration
 $written = [IO.File]::ReadAllText($path,$latin)
+function Test-StaleApiShare($Phase) {
+    $testPath = Join-Path $dir "stale-$Phase.inf"
+    $original = $latin.GetBytes($written)
+    [IO.File]::WriteAllBytes($testPath,$original)
+    $inputs = $vars.Clone()
+    $inputs['OutboundANI.ApiKey'] = 'DummyRotation'
+    $rotation = New-AniPlan $inputs $original
+    $state = @{Restarts=0}
+    function Restart-ManagedApi { $state.Restarts++ }
+    function Confirm-AniInfIdentity($Path,$Service,$Sid) {
+        if ($Service -eq 'OutboundANIAPI' -and ($Phase -eq 'before' -or
+            ![Linq.Enumerable]::SequenceEqual($original,[IO.File]::ReadAllBytes($Path)))) {
+            throw 'Different PhUtil INF'
+        }
+        return 'S-1-5-18'
+    }
+    Assert-Rejected { Invoke-AniConfiguration $testPath $rotation $original } 'Different PhUtil INF'
+    Assert-True ($state.Restarts -eq 0 -and [Linq.Enumerable]::SequenceEqual($original,[IO.File]::ReadAllBytes($testPath))) "no service restart on identity mismatch $Phase replacement"
+}
+Test-StaleApiShare before
+Test-StaleApiShare after
 function Test-PendingProviderUrl {
     # Simulate an already-enabled tenant with the approved URL still cached.
     # A key rotation followed by failed validation must never reach a restart
