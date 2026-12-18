@@ -146,12 +146,17 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     }
     $raw = $check.DefaultPipeline
     if (!$raw -or $raw.Length -ge 1024 -or $raw -notmatch '^\s*\[') { throw 'Unsafe default pipeline.' }
-    try { $defaultSteps = ConvertFrom-Json -InputObject $raw -ErrorAction Stop }
+    try { $defaultSteps = @(ConvertFrom-Json -InputObject $raw -ErrorAction Stop) }
     catch { throw 'Review malformed default pipeline before registration.' }
     foreach ($step in $defaultSteps) {
-        if (!$step.name -or $step.enabled -isnot [bool] -or
-            ($null -ne $step.essential -and $step.essential -isnot [bool])) {
-            throw 'Invalid predial default step. Use JSON booleans for enabled and essential.'
+        # The checker discards the whole pipeline on a type error. Essential can be omitted but cannot be null.
+        # ConvertFrom-Json can materialise ISO date strings as DateTime.
+        if ($step -isnot [pscustomobject] -or !$step.name -or
+            ($step.name -isnot [string] -and $step.name -isnot [datetime]) -or
+            $step.enabled -isnot [bool] -or
+            ($step.psobject.Properties['essential'] -and $step.essential -isnot [bool]) -or
+            ($null -ne $step.extraParameter -and $step.extraParameter -isnot [string] -and $step.extraParameter -isnot [datetime])) {
+            throw 'Invalid predial default step. Use JSON booleans for enabled and essential, a string name and an optional string extraParameter.'
         }
     }
     $values = @{}

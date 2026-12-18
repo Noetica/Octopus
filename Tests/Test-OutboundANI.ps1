@@ -95,6 +95,11 @@ $v5 = $fixture.Replace('DoNotCall','DncAPI').Replace(',"essential":true',',"extr
 $legacyPlan = Get-TestPlan $v5
 Assert-True ($legacyPlan.Dnc -ceq 'DncAPI' -and !$legacyPlan.Values.ContainsKey("Predictive|OrchestratorUrl") -and !$legacyPlan.Values.ContainsKey('PredialCheck|DefaultPipeline')) 'v5 pipeline retained'
 Assert-Rejected { Get-TestPlan $v5.Replace('"enabled":true','"enabled":"true"') } 'JSON booleans'
+foreach ($invalid in '"essential":null','"extraParameter":123','"extraParameter":{}') {
+    Assert-Rejected { Get-TestPlan $fixture.Replace('"essential":true',$invalid) } 'Invalid predial default step'
+}
+Assert-Rejected { Get-TestPlan $fixture.Replace('}]','},{"name":123,"enabled":false}]') } 'Invalid predial default step'
+Assert-True ((Get-TestPlan $fixture.Replace('"essential":true','"extraParameter":null')).Dnc -eq 'DoNotCall') 'nullable extraParameter'
 Assert-Rejected { Get-TestPlan $fixture.Replace('[PredialCheck]','[OtherCheck]') } 'Missing PredialCheck'
 function Test-TargetedRestart {
     $mockState = @{ Status='Running'; Requests=@(); Starts=0 }
