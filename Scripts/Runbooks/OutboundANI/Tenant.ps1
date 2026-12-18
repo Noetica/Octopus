@@ -297,19 +297,43 @@ function Confirm-CheckerRegistrations([string[]]$Expected) {
     if ($remaining.Count) { throw $mismatch }
 }
 
-function Get-AniApiOwner($Service) {
+function Confirm-AniLoadedFile($Service,$Process) {
+    # setup-api.ps1 launches dotnet with a relative DLL. Inspect the actual
+    # loaded module for both dotnet and apphost rather than guessing its cwd.
+    $reviewed = $script:aniVerifiedFiles[$Service]
+    if (!$reviewed.Path -or !$reviewed.Hash) { throw "Missing verified package for $Service." }
+    $modules = @(Get-Process -Id $Process.ProcessId -Module -ErrorAction Stop |
+        Where-Object { $_.ModuleName -eq "$Service.dll" })
+    if ($modules.Count -ne 1 -or !$modules[0].FileName) { throw "Cannot identify the loaded $Service DLL." }
+    $loaded = $modules[0].FileName
+    $identity = Get-FileIdentity $reviewed.Path
+    if (!$identity -or $identity -match ':0+$' -or $identity -cne (Get-FileIdentity $loaded) -or
+        (Get-FileHash -LiteralPath $loaded -Algorithm SHA256 -ErrorAction Stop).Hash -cne $reviewed.Hash) {
+        throw "The loaded $Service DLL does not match the verified installation."
+    }
+    if ($Process.Name -eq "$Service.exe") {
+        $expectedExe = [IO.Path]::ChangeExtension($reviewed.Path,'exe')
+        if (!$Process.ExecutablePath -or (Get-FileIdentity $expectedExe) -cne (Get-FileIdentity $Process.ExecutablePath)) {
+            throw "Unexpected $Service executable path."
+        }
+    }
+}
+
+function Get-AniApiProcess($Service) {
     $port = if ($Service -eq $aniService) { 8122 } else { 8120 }
     $owners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop |
         Select-Object -ExpandProperty OwningProcess -Unique)
     if ($owners.Count -ne 1 -or $owners[0] -le 0) { throw 'Ambiguous API listener.' }
     $process = Get-CimInstance Win32_Process -Filter "ProcessId = $($owners[0])" -ErrorAction Stop
+    if ($process.ProcessId -ne $owners[0]) { throw 'Cannot identify the API process.' }
     if ($process.Name -ne "$Service.exe" -and
         !($process.Name -eq 'dotnet.exe' -and $process.CommandLine -match ('(?i)(?:^|[\\/"\s])' + [regex]::Escape($Service) + '\.dll(?:$|["\s])'))) {
         throw 'Unexpected API host.'
     }
+    Confirm-AniLoadedFile $Service $process
     $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
     if ($owner.ReturnValue -ne 0 -or $owner.Sid -notmatch '^S-1-\d+(-\d+)+$') { throw 'Unknown API owner.' }
-    return $owner.Sid
+    return [pscustomobject]@{Sid=$owner.Sid;ProcessId=$process.ProcessId}
 }
 
 function Get-AniRegistryServer([string]$Sid) {
@@ -337,8 +361,11 @@ function Get-AniRegistryServer([string]$Sid) {
 }
 
 function Confirm-AniInfIdentity($Path,$Service,[string]$Sid) {
+    if (!$Sid) {
+        try { $Sid = (Get-AniApiProcess $Service).Sid }
+        catch { throw "Cannot verify the running $Service package and owner. Check the listener, loaded module path, SHA-256 and process permissions." }
+    }
     try {
-        if (!$Sid) { $Sid = Get-AniApiOwner $Service }
         $server = Get-AniRegistryServer $Sid
         if ($null -eq $server) { $server = Get-AniRegistryServer }
         # LegacyInf concatenates the suffix, so do not repair a missing separator.
@@ -565,10 +592,41 @@ function Save-AniBackup($Path,[byte[]]$Bytes) {
 function Get-ManagedApi($Name) {
     $targets = @(Resolve-Targets -targets @($Name))
     if ($targets.Count -ne 1) { throw "Control Program must list exactly one $Name." }
+    # Resolve-Targets can match the display name alone. Check the actual
+    # command before issuing a request, including every stop/start retry.
+    if ($Name -in $aniService,$checkService) {
+        $record = Get-ItemPropertyValue -LiteralPath $script:serviceManager -Name $targets[0].UUID -ErrorAction Stop
+        $fields = ([string]$record).Split(',')
+        if ($fields.Count -ne 5 -or ![string]::Equals([IO.Path]::GetFileName($fields[2].Trim()),"Start$Name.bat",[StringComparison]::OrdinalIgnoreCase)) {
+            throw "Conflicting Control Program launcher for $Name. Verify Start$Name.bat before retrying."
+        }
+    }
     return $targets[0]
 }
 
-function Restart-ManagedApi($Name) {
+function Start-StoppedAniApi($Name,$Target,[int]$PreviousId) {
+    # As in setup-api.ps1, Stopped can precede actual process exit.
+    # Query all listeners to distinguish a free port from a failed query.
+    $port = if ($Name -eq $aniService) { 8122 } else { 8120 }
+    for ($attempt=1; $attempt -le 12; $attempt++) {
+        $old = if ($PreviousId) { Get-CimInstance Win32_Process -Filter "ProcessId = $PreviousId" -ErrorAction Stop }
+        if (!$old) {
+            $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop)
+            if ($listeners.Count -and $port -notin $listeners.LocalPort) {
+                $current = Get-ManagedApi $Name
+                if (!$Target.UUID -or $current.UUID -ne $Target.UUID -or $current.Status -ne 'Stopped') {
+                    throw "Registration or status changed before starting $Name."
+                }
+                Start-Target -target $current
+                return
+            }
+        }
+        if ($attempt -lt 12) { Start-Sleep -Seconds 3 }
+    }
+    throw "Cannot confirm process exit and a free listener port for stopped $Name."
+}
+
+function Restart-ManagedApi($Name,[int]$PreviousId) {
     $target = Get-ManagedApi $Name
     if ($target.Status -eq 'Running') {
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -587,7 +645,7 @@ function Restart-ManagedApi($Name) {
         $target = $current
     }
     if ($target.Status -ne 'Stopped') { throw "$Name is transitioning. Review Control Program." }
-    Start-Target -target $target
+    Start-StoppedAniApi $Name $target $PreviousId
 }
 
 function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
@@ -616,12 +674,36 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
     }
 }
 
-function Restart-AniComponent($Service,[string[]]$CheckerNames,$Path,$Accounts) {
+function Restart-AniComponent($Service,[string[]]$CheckerNames,$Path,$Accounts,[switch]$Recovery) {
     # Call only under the verified INF read lock, including during rollback.
     # Control Program can report Running before either API has read the INF.
     # Replacement changes the file ID. Resolve paths again under the lock.
     $null = Confirm-AniInfIdentity $Path $Service $Accounts[$Service]
-    Restart-ManagedApi $Service
+    $target = if ($Recovery) { Get-ManagedApi $Service }
+    if ($Recovery -and $target.Status -eq 'Stopped') {
+        # A failed forward start can leave no process to inspect.
+        $previousId = 0
+        Start-StoppedAniApi $Service $target $previousId
+    } else {
+        $previous = Get-AniApiProcess $Service
+        if ($previous.Sid -ne $Accounts[$Service]) { throw "The $Service account changed before restart." }
+        $previousId = $previous.ProcessId
+        Restart-ManagedApi $Service $previousId
+    }
+    # Require a fresh listener from the verified installation before pinging.
+    for ($attempt=1; $attempt -le 12; $attempt++) {
+        try { $current = Get-AniApiProcess $Service }
+        catch {
+            if ($attempt -eq 12) { throw "Cannot verify the new $Service listener after restart." }
+            Start-Sleep -Seconds 3
+            continue
+        }
+        if ($current.ProcessId -ne $previousId) { break }
+        if ($attempt -eq 12) { throw "$Service listener process did not change after restart. Check the Control Program launcher." }
+        Start-Sleep -Seconds 3
+    }
+    if ($current.Sid -ne $Accounts[$Service]) { throw "The $Service account changed during restart. Verify its configuration." }
+    $null = Confirm-AniInfIdentity $Path $Service $current.Sid
     if ($Service -eq $aniService) {
         # The controller resolves the singleton (and caches URL/key) on first use.
         Confirm-AniHealth -DirectOnly
@@ -637,10 +719,11 @@ function Restart-AniComponent($Service,[string[]]$CheckerNames,$Path,$Accounts) 
             }
         }
     }
-    # Confirm the process that actually came up, including its own HKCU.
-    if ((Confirm-AniInfIdentity $Path $Service) -ne $Accounts[$Service]) {
-        throw "The $Service account changed during restart. Verify its configuration."
+    $ready = Get-AniApiProcess $Service
+    if ($ready.ProcessId -ne $current.ProcessId -or $ready.Sid -ne $current.Sid) {
+        throw "$Service listener changed during startup validation."
     }
+    $null = Confirm-AniInfIdentity $Path $Service $ready.Sid
 }
 
 function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,$Plan,$Accounts) {
@@ -668,7 +751,7 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,
         }
         $report += 'Original INF verified.'
         foreach ($service in $Touched) {
-            try { Restart-AniComponent $service $Plan.ExistingNames $Path $Accounts }
+            try { Restart-AniComponent $service $Plan.ExistingNames $Path $Accounts -Recovery }
             catch {
                 $manual += $service
                 $report += "Recovery restart failed for $service. $($_.Exception.Message)"

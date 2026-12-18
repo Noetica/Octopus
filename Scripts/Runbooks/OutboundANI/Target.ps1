@@ -1,5 +1,6 @@
 # Both API DLLs report FileVersion 1.0.0.0. Verify the actual package content.
 function Confirm-AniPackages($Vars, $Packages) {
+    $verified = @{}
     $root = [string]$Vars['Noetica.AppRoot']
     if ($root.TrimEnd('\') -ne 'C:\Synthesys\NoeticaAPIs') {
         throw 'Review Noetica.AppRoot. Expected the standard Synthesys API directory.'
@@ -24,8 +25,10 @@ function Confirm-AniPackages($Vars, $Packages) {
         $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash
         $matchesVersion = @($versions | Where-Object { $catalogue.$_ -eq $hash })
         if ($matchesVersion.Count -eq 0) { throw "Version check failed for $file. $help" }
+        $verified[$app] = @{Path=$file;Hash=$hash}
         Write-Host "Verified $app against $($matchesVersion -join ', ')."
     }
+    $script:aniVerifiedFiles = $verified
 }
 
 function Confirm-DncAvailability($Name) {

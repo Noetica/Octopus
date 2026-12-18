@@ -245,6 +245,8 @@ Assert-Rejected { Get-TestPlan $fixture.Replace('"DoNotCall"','"Do\u0000NotCall"
 Assert-Rejected { Get-TestPlan $fixture.Replace('[PredialCheck]','[OtherCheck]') } 'Missing PredialCheck'
 function Test-TargetedRestart {
     $mockState = @{ Status='Running'; Requests=@(); Starts=0 }
+    $launcher = 'C:\Synthesys\Bin\StartOther.bat'
+    function Get-ItemPropertyValue { return "OutboundANIAPI,ANI,$launcher,30,Running" }
     function Start-Sleep {}
     function Get-ItemProperty { [pscustomobject]@{TOD=1} }
     function New-ItemProperty($Path,$Name,$Value) {
@@ -253,6 +255,9 @@ function Test-TargetedRestart {
         $mockState.Status = 'Stopped'
     }
     function Resolve-Targets($targets) {
+        if ($targets.Count -eq 1 -and $targets[0] -eq 'PredialCheckApi') {
+            return [pscustomobject]@{ Status=$mockState.Status; UUID='FAKE-CHECKER'; Name='PredialCheckApi' }
+        }
         if ($targets.Count -ne 1 -or $targets[0] -ne 'OutboundANIAPI') { throw 'Wrong service target.' }
         [pscustomobject]@{ Status=$mockState.Status; UUID='FAKE-ANI'; Name='OutboundANIAPI' }
     }
@@ -260,12 +265,60 @@ function Test-TargetedRestart {
         if ($target.UUID -ne 'FAKE-ANI' -or $target.Status -ne 'Stopped') { throw 'Unexpected start.' }
         $mockState.Starts++
     }
-    Restart-ManagedApi 'OutboundANIAPI'
+    function Get-CimInstance($ClassName,$Filter) {
+        if ($Filter -ne 'ProcessId = 42') { throw 'Wrong process query.' }
+        if ($mockState.Stuck) { return @{ProcessId=42} }
+    }
+    function Get-NetTCPConnection($State) { [pscustomobject]@{LocalPort=8120} }
+    Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Conflicting Control Program launcher'
+    Assert-Rejected { Restart-ManagedApi 'PredialCheckApi' 42 } 'Conflicting Control Program launcher'
+    Assert-True ($mockState.Requests.Count -eq 0 -and !$mockState.Starts) 'reject wrong launcher before any control request'
+    $launcher = 'C:\Synthesys\Bin\StartOutboundANIAPI.bat'
+    Assert-True ((Get-ManagedApi 'OutboundANIAPI').UUID -eq 'FAKE-ANI') 'full path to the registered launcher'
+    $launcher = 'StartOutboundANIAPI.bat'
+    Restart-ManagedApi 'OutboundANIAPI' 42
     Assert-True (($mockState.Requests -join ',') -eq 'Stop:FAKE-ANI' -and $mockState.Starts -eq 1) 'targeted restart'
+    $mockState.Stuck = $true
+    Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Cannot confirm process exit'
+    Assert-True ($mockState.Starts -eq 1) 'no duplicate start while the old process is still exiting'
     $mockState.Status = 'Starting'
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' } 'transitioning'
 }
 Test-TargetedRestart
+function Test-AniInstallation {
+    $good = "$dir\approved\OutboundANIAPI.dll"
+    $old = "$dir\previous\OutboundANIAPI.dll"
+    foreach ($file in $good,$old) {
+        [void][IO.Directory]::CreateDirectory((Split-Path $file))
+        [IO.File]::WriteAllText($file,'same contents')
+    }
+    $script:aniVerifiedFiles = @{OutboundANIAPI=@{Path=$good;Hash=(Get-FileHash -LiteralPath $good).Hash}}
+    $loaded = $old
+    $moduleName = 'OutboundANIAPI.dll'
+    function Get-Process($Id,[switch]$Module) {
+        if (!$Module -or $Id -ne 42) { throw 'Unexpected module query' }
+        [pscustomobject]@{ModuleName=$moduleName;FileName=$loaded}
+    }
+    $hostProcess = @{ProcessId=42;Name='dotnet.exe'}
+    Assert-Rejected { Confirm-AniLoadedFile OutboundANIAPI $hostProcess } 'does not match the verified installation'
+    $loaded = $good
+    Confirm-AniLoadedFile OutboundANIAPI $hostProcess
+    [IO.File]::WriteAllText($good,'changed')
+    Assert-Rejected { Confirm-AniLoadedFile OutboundANIAPI $hostProcess } 'does not match the verified installation'
+    $moduleName = 'PredialCheckApi.dll'
+    $loaded = "$dir\approved\$moduleName"
+    $exe = "$dir\approved\PredialCheckApi.exe"
+    $other = "$dir\previous\PredialCheckApi.exe"
+    foreach ($file in $loaded,$exe,$other) { [IO.File]::WriteAllText($file,'fixture') }
+    $script:aniVerifiedFiles.PredialCheckApi = @{Path=$loaded;Hash=(Get-FileHash -LiteralPath $loaded).Hash}
+    $apphost = @{ProcessId=42;Name='PredialCheckApi.exe';ExecutablePath=$exe}
+    Confirm-AniLoadedFile PredialCheckApi $apphost
+    foreach ($invalidPath in @($null,$other)) {
+        $apphost.ExecutablePath = $invalidPath
+        Assert-Rejected { Confirm-AniLoadedFile PredialCheckApi $apphost } 'Unexpected PredialCheckApi executable path'
+    }
+}
+Test-AniInstallation
 function Test-PhUtilIdentity {
     # Real Windows file IDs, fake API owners and registry values.
     $primary = "$dir\primary\"
@@ -282,10 +335,11 @@ function Test-PhUtilIdentity {
         [pscustomobject]@{OwningProcess=$LocalPort}
     }
     function Get-CimInstance($ClassName,$Filter) {
-        if ($Filter -eq 'ProcessId = 8122') { return @{Name='dotnet.exe';CommandLine='dotnet "C:\Api\OutboundANIAPI.dll"';Id=22} }
-        if ($Filter -eq 'ProcessId = 8120') { return @{Name='PredialCheckApi.exe';Id=20} }
+        if ($Filter -eq 'ProcessId = 8122') { return @{Name='dotnet.exe';CommandLine='dotnet OutboundANIAPI.dll';Id=22;ProcessId=8122} }
+        if ($Filter -eq 'ProcessId = 8120') { return @{Name='PredialCheckApi.exe';Id=20;ProcessId=8120} }
         throw 'Wrong process query'
     }
+    function Confirm-AniLoadedFile {}
     function Invoke-CimMethod($InputObject,$MethodName) {
         if ($MethodName -ne 'GetOwnerSid') { throw 'Wrong owner query' }
         return @{ReturnValue=0;Sid="S-1-5-$($InputObject.Id)"}
@@ -320,6 +374,10 @@ function Test-PhUtilIdentity {
     Assert-Rejected { Get-AniInfOwners $local } 'PhUtil INF for OutboundANIAPI'
 }
 Test-PhUtilIdentity
+$script:fakePid = 42
+function Get-AniApiProcess($Service) {
+    [pscustomobject]@{Sid='S-1-5-18';ProcessId=$script:fakePid}
+}
 function Confirm-AniInfIdentity($Path,$Service,$Sid) { return 'S-1-5-18' }
 [IO.File]::WriteAllBytes($path,$latin.GetBytes($fixture))
 Assert-True ([Linq.Enumerable]::SequenceEqual((Read-AniTargetInf $path),$latin.GetBytes($fixture))) 'Windows profile agrees on DB settings'
@@ -346,6 +404,7 @@ Assert-Rejected { Get-CheckerStartTime } 'process start time'
 $script:hostNameForTest = 'dotnet'
 Assert-Rejected { Confirm-CheckerBaseline "$dir\missing.inf" } 'INF change time'
 function Restart-ManagedApi($Name) {
+    $script:fakePid++
     $script:restarts += $Name
     if ($Name -eq 'PredialCheckApi') { $script:liveNames = @('DoNotCall','OutboundANI') }
 }
@@ -465,6 +524,7 @@ function Test-IndependentChecker($Scenario) {
     [IO.File]::WriteAllBytes($testPath,$priorBytes)
     $state = @{Names=@('DoNotCall');Calls=@();Probes=0}
     function Restart-ManagedApi($Name) {
+        $script:fakePid++
         $state.Calls += $Name
         if ($state.Calls.Count -eq 1 -and $Scenario -eq 'reloaded') {
             # An external restart reads the temporary INF before ANI is ready.
@@ -504,6 +564,7 @@ function Test-AniRecovery($Scenario) {
     $competing = $latin.GetBytes($fixture + 'competing-edit')
     $calls = [Collections.Generic.List[string]]::new()
     function Restart-ManagedApi($Name) {
+        $script:fakePid++
         $calls.Add($Name)
         if ($calls.Count -le 2) {
             # A competing editor must not change the INF while either API reloads it.
@@ -608,6 +669,50 @@ $script:campaigns.Clear()
 $script:restarts = @()
 Invoke-TestConfiguration
 $written = [IO.File]::ReadAllText($path,$latin)
+function Test-UnchangedAniProcess {
+    $testPath = Join-Path $dir 'unchanged-process.inf'
+    $original = $latin.GetBytes($written)
+    [IO.File]::WriteAllBytes($testPath,$original)
+    $inputs = $vars.Clone()
+    $inputs['OutboundANI.ApiKey'] = 'DummyRotation'
+    $rotation = New-AniPlan $inputs $original
+    $state = @{Attempts=0}
+    function Restart-ManagedApi($Name) { $state.Attempts++ }
+    Assert-Rejected { Invoke-AniConfiguration $testPath $rotation $original } 'listener process did not change.*Original INF verified.*listener process did not change.*manual recovery of OutboundANIAPI'
+    Assert-True ($state.Attempts -eq 2 -and [Linq.Enumerable]::SequenceEqual($original,[IO.File]::ReadAllBytes($testPath))) 'unchanged listener fails key rotation and recovery with original bytes restored'
+    Assert-Rejected { Restart-AniComponent 'PredialCheckApi' @('DoNotCall') $testPath @{PredialCheckApi='S-1-5-18'} } 'listener process did not change'
+    Assert-Rejected { Restart-AniComponent 'PredialCheckApi' @('DoNotCall') $testPath @{PredialCheckApi='S-1-5-18'} -Recovery } 'listener process did not change'
+}
+Test-UnchangedAniProcess
+function Test-StoppedAniRecovery {
+    $fixtureState = @{Port=8120;Starts=0;Reads=0}
+    function Get-ManagedApi($Name) { @{Status='Stopped';UUID='FAKE-CHECKER'} }
+    function Get-NetTCPConnection($State) {
+        if ($State -ne 'Listen') { throw 'Expected all listeners.' }
+        [pscustomobject]@{LocalPort=$fixtureState.Port}
+    }
+    function Get-AniApiProcess($Service) {
+        if (!$fixtureState.Starts) { throw 'No process running.' }
+        $fixtureState.Reads++
+        [pscustomobject]@{Sid='S-1-5-18';ProcessId=55}
+    }
+    function Start-Target($target) {
+        if ($target.UUID -ne 'FAKE-CHECKER') { throw 'Unexpected start.' }
+        $fixtureState.Starts++
+    }
+    function Confirm-CheckerRegistrations($Expected) {
+        if ($Expected -ne 'DoNotCall') { throw 'Incorrect recovery registrations.' }
+    }
+    $original = [IO.File]::ReadAllBytes($path)
+    $accounts = @{PredialCheckApi='S-1-5-18'}
+    $plan = @{ExistingNames=@('DoNotCall')}
+    $report = Restore-AniConfiguration $path $original $original @('PredialCheckApi') $plan $accounts
+    Assert-True (!$fixtureState.Starts -and $report -match 'manual recovery of PredialCheckApi') 'blocked stopped checker recovery with an occupied port'
+    $fixtureState.Port = 8122
+    $report = Restore-AniConfiguration $path $original $original @('PredialCheckApi') $plan $accounts
+    Assert-True ($fixtureState.Starts -eq 1 -and $fixtureState.Reads -eq 2 -and $report -notmatch 'manual recovery') 'start and verify a stopped checker after restoring the INF'
+}
+Test-StoppedAniRecovery
 function Test-StaleApiShare($Phase) {
     $testPath = Join-Path $dir "stale-$Phase.inf"
     $original = $latin.GetBytes($written)
@@ -639,6 +744,7 @@ function Test-PendingProviderUrl {
     $inputs['OutboundANI.ApiKey'] = 'DummyRotation'
     $state = @{Cached=$approved;Restarts=0;Writes=0}
     function Restart-ManagedApi($Name) {
+        $script:fakePid++
         $state.Restarts++
         $state.Cached = (Get-Settings ([IO.File]::ReadAllBytes($testPath))).OutboundANI.ServiceURL
     }
@@ -671,6 +777,7 @@ function Test-AniFirstPing([switch]$FailRecovery) {
     $rotation = New-AniPlan $inputs $original
     $probes = @{Restarts=0;Attempts=0;Blocked=0;Cached=@()}
     function Restart-ManagedApi($Name) {
+        $script:fakePid++
         if ($Name -ne 'OutboundANIAPI') { throw 'Unexpected checker restart.' }
         $probes.Restarts++
         $probes.Attempts = 0
@@ -710,6 +817,7 @@ function Test-RegistrationOnlyPing {
     $state = @{Checked=$false; Names=@('DoNotCall'); Restarts=@()
         Cached=@{ServiceURL='https://old.invalid'; ApiKey='PreviousDummyKey'}}
     function Restart-ManagedApi($Name) {
+        $script:fakePid++
         $state.Restarts += $Name
         if ($Name -eq 'OutboundANIAPI') {
             $state.Cached = $null
