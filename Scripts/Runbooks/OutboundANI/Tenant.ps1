@@ -376,6 +376,9 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     }
     $plan = [pscustomobject]@{
         Values=$values; Register=$register; Name=$registered; Ani=$ani; Dnc=$dnc
+        # The ping cannot identify cached provider settings. A new registration
+        # must start a fresh ANI instance even when the INF already matches.
+        RestartAni=($ani -or $register)
         ExistingNames=$names
     }
     if ($register) { Confirm-AniRegistration $plan }
@@ -563,10 +566,10 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             $written = $true
         }
         # Even a registration-only run may be the API's first request.
-        $action = if ($plan.Ani) { "$aniService restart" } else { "$aniService ping" }
+        $action = if ($plan.RestartAni) { "$aniService restart" } else { "$aniService ping" }
         $guard = Open-AniRestartGuard $Path $after $action
         try {
-            if ($plan.Ani) {
+            if ($plan.RestartAni) {
                 $touched += $aniService
                 Restart-AniComponent $aniService
             } else {
@@ -600,6 +603,6 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         }
         throw "OB ANI configuration failed. $reason"
     }
-    Write-Host "Local OB ANI and checker healthy. API settings changed: $($plan.Ani). Registration added: $($plan.Register)."
+    Write-Host "Local OB ANI and checker healthy. API settings changed: $($plan.Ani). OB ANI restarted: $($plan.RestartAni). Registration added: $($plan.Register)."
     Write-Host 'No provider lookup performed. Verify credentials and list activation separately.'
 }

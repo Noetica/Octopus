@@ -547,9 +547,20 @@ function Test-RegistrationOnlyPing {
     $testPath = Join-Path $dir 'registration-only.inf'
     $original = $latin.GetBytes(($written -replace '(?m)^Service2=OutboundANI,[^\r\n]*\r?\n?', ''))
     [IO.File]::WriteAllBytes($testPath,$original)
-    $state = @{Checked=$false; Names=@('DoNotCall')}
+    # A healthy running instance may still cache the previous endpoint and key.
+    $state = @{Checked=$false; Names=@('DoNotCall'); Restarts=@()
+        Cached=@{ServiceURL='https://old.invalid'; ApiKey='PreviousDummyKey'}}
     function Restart-ManagedApi($Name) {
-        if ($Name -ne 'PredialCheckApi' -or !$state.Checked) { throw 'Unexpected restart before direct ping.' }
+        $state.Restarts += $Name
+        if ($Name -eq 'OutboundANIAPI') {
+            $state.Cached = $null
+            return
+        }
+        if ($Name -ne 'PredialCheckApi' -or !$state.Checked -or
+            $state.Cached.ServiceURL -cne $vars['OutboundANI.ServiceURL'] -or
+            $state.Cached.ApiKey -cne $vars['OutboundANI.ApiKey']) {
+            throw 'Registration attempted before loading verified provider settings.'
+        }
         $state.Names += 'OutboundANI'
     }
     function Invoke-RestMethod($Uri) {
@@ -558,6 +569,9 @@ function Test-RegistrationOnlyPing {
             if (!$state.Checked) {
                 try { [IO.File]::Open($testPath,'Open','Write','ReadWrite').Dispose() }
                 catch [IO.IOException] { $state.Checked = $true }
+                if ($null -eq $state.Cached) {
+                    $state.Cached = (Get-Settings ([IO.File]::ReadAllBytes($testPath))).OutboundANI
+                }
             }
             return @{payload=@{version='1';name='OutboundANIAPI'}}
         }
@@ -569,7 +583,9 @@ function Test-RegistrationOnlyPing {
     $registration = New-AniPlan $vars $original
     Invoke-AniConfiguration $testPath $registration $original
     Assert-True ($registration.Register -and !$registration.Ani -and $state.Checked) 'registration-only first ping is guarded'
+    Assert-True ($registration.RestartAni -and ($state.Restarts -join ',') -ceq 'OutboundANIAPI,PredialCheckApi') 'refresh stale ANI cache before registering'
     $noChange = New-AniPlan $vars ([IO.File]::ReadAllBytes($testPath))
+    Assert-True (!$noChange.RestartAni -and !$noChange.Register) 'no restart after registration when unchanged'
     Assert-Rejected { Invoke-AniConfiguration $testPath $noChange $original } 'INF changed before OutboundANIAPI ping'
 }
 Test-RegistrationOnlyPing
