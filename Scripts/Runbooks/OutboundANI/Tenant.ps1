@@ -250,6 +250,10 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         if ($k -notmatch '^Service\d+$') { continue }
         if ($k -notmatch '^Service([1-9]\d?|100)$') { throw 'Service index outside 1..100.' }
         $index = [int]$Matches[1]
+        # GetPrivateProfileString removes matching outer quotes before the checker parses CSV.
+        if ($check[$k] -match '^([''"]).*\1$') {
+            throw "Ambiguous CSV in $k. Leave the service name unquoted so Windows preserves field boundaries."
+        }
         $fields = $check[$k].Split(',')
         if ($fields.Count -lt 2) { throw "Malformed $k." }
         # An unmatched quote would change the checker's CSV field boundaries.

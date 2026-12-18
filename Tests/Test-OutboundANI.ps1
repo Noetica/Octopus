@@ -119,6 +119,9 @@ foreach ($wrongUrl in 'http://localhost:8110/noetica/api/CLIRotation/predialchec
     Assert-Rejected { Get-TestPlan $fixture.Replace($dncUrl,$wrongUrl) } 'Unexpected DNC endpoint'
 }
 Assert-Rejected { Get-TestPlan $fixture.Replace('Service1=DoNotCall,','Service1="DoNotCall,') } 'Ambiguous CSV'
+foreach ($entry in ('"DoNotCall","'+$dncUrl+'"'),('"DoNotCall",'+$dncUrl+',"Phone Home"')) {
+    Assert-Rejected { Get-TestPlan $fixture.Replace("DoNotCall,$dncUrl",$entry) } 'Ambiguous CSV'
+}
 Assert-True ((Get-TestPlan $fixture.Replace($dncUrl,('"'+$dncUrl+'","Phone Home"'))).Register) 'quoted DNC URL with extra parameter'
 $hidden = '<CampaignAdditional><Attribute PredialPipeline="[{&quot;Name&quot;:&quot;Outbound\u0041NI&quot;,&quot;Enabled&quot;:true}]" /></CampaignAdditional>'
 foreach ($row in '<CampaignAdditional/>','<Additional><Attribute PredialPipeline="[]" /></Additional>',$hidden.Replace('true','false'),$hidden.Replace('Outbound','Other')) {
