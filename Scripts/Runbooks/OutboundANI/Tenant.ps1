@@ -503,6 +503,20 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched)
     return ($report -join ' ')
 }
 
+function Open-AniRestartGuard($Path,[byte[]]$Expected,$Service) {
+    # Keep the validated bytes stable from the check through service startup.
+    $guard = [IO.File]::Open($Path,'Open','Read','Read')
+    try {
+        if (![Linq.Enumerable]::SequenceEqual($Expected,[IO.File]::ReadAllBytes($Path))) {
+            throw "INF changed before $Service restart."
+        }
+        return $guard
+    } catch {
+        $guard.Dispose()
+        throw
+    }
+}
+
 function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
     $touched = @()
     $written = $false
@@ -514,7 +528,13 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             Write-InfFileSafely -Path $Path -Bytes $after -ExpectedBytes $before
             $written = $true
         }
-        if ($plan.Ani) { $touched += $aniService; Restart-ManagedApi $aniService }
+        if ($plan.Ani) {
+            $guard = Open-AniRestartGuard $Path $after $aniService
+            try {
+                $touched += $aniService
+                Restart-ManagedApi $aniService
+            } finally { $guard.Dispose() }
+        }
         Confirm-AniHealth $plan -DirectOnly
         if ($plan.Register) {
             # Provider startup can take time. Recheck the live set, stored pipelines
@@ -523,11 +543,11 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             if ((Get-CheckerStartTime) -ne $checkerStarted) {
                 throw 'Checker process changed during configuration. Verify its active DNC policy before retrying.'
             }
-            if (![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {
-                throw 'INF changed before checker restart.'
-            }
-            $touched += $checkService
-            Restart-ManagedApi $checkService
+            $guard = Open-AniRestartGuard $Path $after 'checker'
+            try {
+                $touched += $checkService
+                Restart-ManagedApi $checkService
+            } finally { $guard.Dispose() }
         }
         Confirm-AniHealth $plan
         if ($written -and ![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {

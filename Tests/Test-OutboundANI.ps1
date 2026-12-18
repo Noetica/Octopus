@@ -367,7 +367,12 @@ function Test-AniRecovery($Scenario) {
     $calls = [Collections.Generic.List[string]]::new()
     function Restart-ManagedApi($Name) {
         $calls.Add($Name)
-        if ($calls.Count -le 2) { return }
+        if ($calls.Count -le 2) {
+            # A competing editor must not change the INF while either API reloads it.
+            try { [IO.File]::Open($testPath,'Open','Write','ReadWrite').Dispose() }
+            catch [IO.IOException] { return }
+            throw "INF was writable during $Name restart."
+        }
         if (![Linq.Enumerable]::SequenceEqual($priorBytes,[IO.File]::ReadAllBytes($testPath))) {
             throw 'Recovery used the wrong settings.'
         }
