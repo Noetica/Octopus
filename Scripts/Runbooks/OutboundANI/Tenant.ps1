@@ -20,7 +20,7 @@ function Get-Settings([byte[]]$Bytes) {
         if ($line -match '^\s*\[([^\]]+)\]\s*$') {
             $section = $Matches[1]
             if ($section -ne $section.Trim()) { throw 'Ambiguous INF section header.' }
-            if ($section -in 'System','Predictive','PredialCheck','OutboundANI') {
+            if ($section -in 'System','Predictive','PredialCheck','OutboundANI','DB') {
                 if ($result.ContainsKey($section)) { throw "Duplicate [$section] section." }
                 $result[$section] = @{}
             }
@@ -38,11 +38,50 @@ function Get-Settings([byte[]]$Bytes) {
             $Matches[2].Trim([char[]]" `t")
         } else { $Matches[2].Trim() }
         if ($section -eq 'System' -and $key -ne 'TenantName') { continue }
+        if ($section -eq 'DB' -and $key -notin 'DBServer','DBNAME') { continue }
         if ($section -eq 'Predictive' -and $key -ne 'OrchestratorUrl') { continue }
         if ($result[$section].ContainsKey($key)) { throw "Duplicate setting in [$section]." }
         $result[$section][$key] = $value
     }
     return $result
+}
+
+function Get-AniDatabase($Settings) {
+    # Require explicit unambiguous settings instead of guessing PhoenixDB
+    # defaults from a machine name or the login's default catalogue.
+    $db = $Settings.DB
+    foreach ($key in 'DBServer','DBNAME') {
+        if (!$db -or !$db[$key] -or $db[$key].Length -ge 1023 -or $db[$key] -match '[^\x20-\x7E]|[;''"]') {
+            throw "Require an explicit, unquoted [DB] $key to verify the checker database."
+        }
+    }
+    return $db
+}
+
+function Read-AniTargetInf($Path) {
+    $null = Get-AniInfOwners $Path
+    $before = [IO.File]::ReadAllBytes($Path)
+    $db = Get-AniDatabase (Get-Settings $before)
+    # PhUtil's InfCache reads these keys via the Windows ANSI profile API.
+    if (!('AniDbProfile' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AniDbProfile {
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+    public static extern uint GetPrivateProfileString(string section, string key,
+        string fallback, StringBuilder buffer, int capacity, string path);
+}
+'@
+    }
+    foreach ($key in 'DBServer','DBNAME') {
+        $value = [Text.StringBuilder]::new(1024)
+        $count = [AniDbProfile]::GetPrivateProfileString('DB',$key,'',$value,$value.Capacity,$Path)
+        if (!$count -or $count -ge 1023 -or ![string]::Equals($value.ToString(),$db[$key],[StringComparison]::Ordinal)) {
+            throw "Cannot verify the effective [DB] $key read by PhUtil."
+        }
+    }
+    return ,$before
 }
 
 function New-AniSqlConnection {
@@ -51,13 +90,36 @@ function New-AniSqlConnection {
     return [Data.SqlClient.SqlConnection]::new($cs)
 }
 
-function Test-LegacyDncRows {
+function Open-AniSqlConnection($Database) {
+    # Never redirect registry credentials to an INF-supplied server. Validate
+    # the actual connection used for each read, including the pre-restart scan.
+    $connection = $null
+    try {
+        $connection = New-AniSqlConnection
+        $settings = [Data.SqlClient.SqlConnectionStringBuilder]::new($connection.ConnectionString)
+        if (!$Database.DBServer -or !$Database.DBNAME -or
+            ![string]::Equals($settings.DataSource,$Database.DBServer,[StringComparison]::OrdinalIgnoreCase) -or
+            ![string]::Equals($settings.InitialCatalog,$Database.DBNAME,[StringComparison]::Ordinal) -or
+            $settings.FailoverPartner -or $settings.AttachDBFilename -or $settings.UserInstance -or
+            $settings.ApplicationIntent -ne 'ReadWrite') { throw 'Database configuration mismatch.' }
+        $connection.Open()
+        if (![string]::Equals($connection.DataSource,$Database.DBServer,[StringComparison]::OrdinalIgnoreCase) -or
+            ![string]::Equals($connection.Database,$Database.DBNAME,[StringComparison]::Ordinal)) {
+            throw 'Connected database mismatch.'
+        }
+        return $connection
+    } catch {
+        if ($null -ne $connection) { $connection.Dispose() }
+        throw 'Cannot verify the SQL connection against the checker DBServer and DBNAME. Check database access and configuration.'
+    }
+}
+
+function Test-LegacyDncRows($Database) {
     # Match the dialler's XML attribute lookup, regardless of whitespace or
     # quoting. Keep the same outbound population as DeployPredialCheck.
     $connection = $query = $reader = $null
     try {
-        $connection = New-AniSqlConnection
-        $connection.Open()
+        $connection = Open-AniSqlConnection $Database
         $query = $connection.CreateCommand()
         $query.CommandTimeout = 30
         foreach ($sql in @(
@@ -79,7 +141,7 @@ function Test-LegacyDncRows {
         }
         return $false
     } catch {
-        throw 'Unable to verify the DNC migration. Check SQL access and outbound campaign and list Additional XML.'
+        throw 'Unable to verify the DNC migration. Check SQL access, DBServer and DBNAME, and campaign and list Additional XML.'
     } finally {
         if ($null -ne $reader) { $reader.Dispose() }
         if ($null -ne $query) { $query.Dispose() }
@@ -87,7 +149,7 @@ function Test-LegacyDncRows {
     }
 }
 
-function Confirm-PredialMigration($Path) {
+function Confirm-PredialMigration($Path,$Database) {
     $xmlPath = Join-Path (Split-Path -Parent $Path) 'Properties\UseGlobalDNC.xml'
     $xml = [xml]::new()
     $xml.XmlResolver = $null
@@ -98,13 +160,13 @@ function Confirm-PredialMigration($Path) {
     $campaign = $null -ne $xml.SelectSingleNode("//Classes/Class[normalize-space(.)='Campaign']")
     $list = $null -ne $xml.SelectSingleNode("//Classes/Class[normalize-space(.)='OutboundList']")
     if ($campaign -or $list) {
-        $rows = Test-LegacyDncRows
+        $rows = Test-LegacyDncRows $Database
         if ($campaign -and $list) {
             throw "Legacy DNC classes Campaign and OutboundList both present. Legacy SQL attributes found: $rows. Review DeployPredialCheck before enabling OB ANI."
         }
         throw "Partial DNC migration. Campaign present: $campaign. OutboundList present: $list. Legacy SQL attributes found: $rows. Review XML and database together."
     }
-    if (Test-LegacyDncRows) { throw 'Legacy UseGlobalDNC remains in campaign or list data. Review migration before continuing.' }
+    if (Test-LegacyDncRows $Database) { throw 'Legacy UseGlobalDNC remains in campaign or list data. Review migration before continuing.' }
 }
 
 function Get-AniProviderKey($Vars) {
@@ -185,7 +247,7 @@ function Test-StoredAniStep([string]$Additional, [string]$Name) {
     return $false
 }
 
-function Confirm-StoredAniPipelines([string]$Name) {
+function Confirm-StoredAniPipelines([string]$Name,$Database) {
     # Campaign Manager can hide unregistered services. New lists inherit the
     # campaign's raw Additional XML, even when no list yet uses the step.
     $sources = [ordered]@{
@@ -195,8 +257,7 @@ function Confirm-StoredAniPipelines([string]$Name) {
     $connection = $reader = $query = $null
     $source = 'list and campaign'
     try {
-        $connection = New-AniSqlConnection
-        $connection.Open()
+        $connection = Open-AniSqlConnection $Database
         $query = $connection.CreateCommand()
         $query.CommandTimeout = 30
         $enabled = $false
@@ -211,7 +272,7 @@ function Confirm-StoredAniPipelines([string]$Name) {
             $reader = $null
         }
     } catch {
-        throw "Cannot verify stored $source pipelines. Review SQL access and the Additional XML and pipeline JSON."
+        throw "Cannot verify stored $source pipelines. Review SQL access, DBServer and DBNAME, Additional XML and pipeline JSON."
     } finally {
         if ($null -ne $reader) { $reader.Dispose() }
         if ($null -ne $query) { $query.Dispose() }
@@ -360,7 +421,7 @@ public static class AniFileInfo {
 function Confirm-AniRegistration($Plan) {
     # Only a new registration can activate hidden steps. Every run requires
     # the complete running set to match the pre-change INF, including rotations.
-    if ($Plan.Register) { Confirm-StoredAniPipelines $Plan.Name }
+    if ($Plan.Register) { Confirm-StoredAniPipelines $Plan.Name $Plan.Database }
     Confirm-CheckerRegistrations $Plan.ExistingNames
 }
 
@@ -372,6 +433,7 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     }
     $key = Get-AniProviderKey $Vars
     $inf = Get-Settings $Bytes
+    $database = Get-AniDatabase $inf
     # Recovery restarts ANI with the original file. A pending URL edit there
     # could otherwise become the destination for customer numbers and the key.
     $existingUrl = $inf.OutboundANI.ServiceURL
@@ -458,6 +520,7 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         }
     }
     $plan = [pscustomobject]@{
+        Database=$database
         Values=$values; Register=$register; Name=$registered; Ani=$ani; Dnc=$dnc
         # The ping cannot identify cached provider settings. A new registration
         # must start a fresh ANI instance even when the INF already matches.

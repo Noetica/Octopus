@@ -64,6 +64,9 @@ foreach ($step in 'Preflight','Configure') {
 $fixture = @'
 [System]
 TenantName=Sample
+[DB]
+DBServer=test-sql
+DBNAME=TestTenant
 [Predictive]
 OrchestratorUrl=http://localhost:8120/predial/decide
 [PredialCheck]
@@ -74,6 +77,10 @@ Untouched=ABC
 '@
 $latin = [Text.Encoding]::GetEncoding(28591)
 $fixture += [char]233
+$fixtureDb = Get-AniDatabase (Get-Settings ($latin.GetBytes($fixture)))
+$script:registrySql = 'Server=TEST-SQL;Database=TestTenant;Integrated Security=True'
+$script:connectedDb = 'TestTenant'
+$script:sqlOpens = 0
 function Get-TestPlan($Text) { New-AniPlan $vars ($latin.GetBytes($Text)) }
 $script:lists = [Data.DataTable]::new()
 [void]$script:lists.Columns.Add('Additional',[string])
@@ -85,8 +92,9 @@ function Invoke-RestMethod($Uri) {
 }
 function New-AniSqlConnection {
     if ($script:sqlUnavailable) { throw 'Fake SQL error' }
-    $db = [pscustomobject]@{CommandText='';CommandTimeout=0}
-    $db | Add-Member ScriptMethod Open {}
+    $db = [pscustomobject]@{CommandText='';CommandTimeout=0;ConnectionString=$script:registrySql
+        DataSource='test-sql';Database=$script:connectedDb}
+    $db | Add-Member ScriptMethod Open { $script:sqlOpens++ }
     $db | Add-Member ScriptMethod Dispose {}
     $db | Add-Member ScriptMethod CreateCommand { return $this }
     $db | Add-Member ScriptMethod ExecuteReader {
@@ -101,35 +109,53 @@ function New-AniSqlConnection {
 }
 $xmlFile = Join-Path $dir 'Properties\UseGlobalDNC.xml'
 [void][IO.Directory]::CreateDirectory((Split-Path $xmlFile))
-Assert-Rejected { Confirm-PredialMigration $path } 'Cannot verify'
+Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'Cannot verify'
 foreach ($class in 'Campaign','OutboundList') {
     [IO.File]::WriteAllText($xmlFile,"<Classes><Class>$class</Class></Classes>")
-    Assert-Rejected { Confirm-PredialMigration $path } 'Partial DNC migration'
+    Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'Partial DNC migration'
 }
 [IO.File]::WriteAllText($xmlFile,'<Property/>')
-Assert-Rejected { Confirm-PredialMigration $path } 'no recognised Classes'
+Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'no recognised Classes'
 [IO.File]::WriteAllText($xmlFile,'<Classes><Class>Campaign</Class><Class>OutboundList</Class></Classes>')
-Assert-Rejected { Confirm-PredialMigration $path } 'both present'
+Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'both present'
 [IO.File]::WriteAllText($xmlFile,'<Classes/>')
 # Only the database boundary is faked. Exercise the actual XML lookup in
 # both queries, including a match after unrelated records.
 foreach ($table in $script:campaigns,$script:lists) {
     [void]$table.Rows.Add('  ')
     [void]$table.Rows.Add('<Additional><Attribute Note="UseGlobalDNC=True" OtherUseGlobalDNC="False"/></Additional>')
-    Assert-True (!(Test-LegacyDncRows)) 'text and unrelated attribute names are not legacy settings'
+    Assert-True (!(Test-LegacyDncRows $fixtureDb)) 'text and unrelated attribute names are not legacy settings'
     foreach ($attribute in 'UseGlobalDNC="True"', "UseGlobalDNC = 'False'", "UseGlobalDNC`t`r`n = `t`"True`"") {
         $row = $table.Rows.Add("<Additional><Attribute Other='x' $attribute/></Additional>")
-        Assert-Rejected { Confirm-PredialMigration $path } 'Legacy UseGlobalDNC'
+        Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'Legacy UseGlobalDNC'
         $table.Rows.Remove($row)
     }
     [void]$table.Rows.Add('<Additional><Attribute')
-    Assert-Rejected { Confirm-PredialMigration $path } 'Unable to verify the DNC migration'
+    Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'Unable to verify the DNC migration'
     $table.Clear()
 }
 $script:sqlUnavailable = $true
-Assert-Rejected { Confirm-PredialMigration $path } 'Unable to verify the DNC migration'
+Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'Unable to verify the DNC migration'
 $script:sqlUnavailable = $false
-Confirm-PredialMigration $path
+Confirm-PredialMigration $path $fixtureDb
+$goodConnection = $script:registrySql
+$opensBefore = $script:sqlOpens
+foreach ($wrong in 'Server=other;Database=TestTenant','Server=test-sql;Database=OtherTenant',
+        'Server=test-sql','Server=test-sql;Database=TestTenant;ApplicationIntent=ReadOnly',
+        'Server=test-sql;Database=TestTenant;Failover Partner=other') {
+    $script:registrySql = $wrong
+    Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'DBServer and DBNAME'
+    Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored.*DBServer and DBNAME'
+}
+Assert-True ($script:sqlOpens -eq $opensBefore) 'reject conflicting SQL connection before opening either query path'
+$script:registrySql = $goodConnection
+$script:connectedDb = 'Unexpected'
+Assert-Rejected { Confirm-PredialMigration $path $fixtureDb } 'DBServer and DBNAME'
+Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored.*DBServer and DBNAME'
+$script:connectedDb = 'TestTenant'
+Assert-Rejected { Get-TestPlan $fixture.Replace('DBNAME=TestTenant','DBNAME=OtherTenant') } 'Cannot verify stored.*DBServer and DBNAME'
+Assert-Rejected { Get-TestPlan $fixture.Replace('DBServer=test-sql','DBServer=') } 'explicit.*DBServer'
+Assert-Rejected { Get-TestPlan $fixture.Replace('DBNAME=TestTenant','') } 'explicit.*DBNAME'
 $dncUrl = 'http://localhost:8108/noetica/api/DNC/predialcheck'
 foreach ($wrongUrl in 'http://localhost:8110/noetica/api/CLIRotation/predialcheck',"$dncUrl/other",'http://elsewhere.invalid:8108/noetica/api/DNC/predialcheck') {
     Assert-Rejected { Get-TestPlan $fixture.Replace($dncUrl,$wrongUrl) } 'Unexpected DNC endpoint'
@@ -295,6 +321,8 @@ function Test-PhUtilIdentity {
 }
 Test-PhUtilIdentity
 function Confirm-AniInfIdentity($Path,$Service,$Sid) { return 'S-1-5-18' }
+[IO.File]::WriteAllBytes($path,$latin.GetBytes($fixture))
+Assert-True ([Linq.Enumerable]::SequenceEqual((Read-AniTargetInf $path),$latin.GetBytes($fixture))) 'Windows profile agrees on DB settings'
 function Get-ManagedApi($Name) { @{Status='Running'} }
 $script:owners = @(42,42)
 $script:hostNameForTest = 'PredialCheckApi'
@@ -331,6 +359,7 @@ function Test-Install {
         if ($leaf -eq $badFile) { return @{Hash='invalid'} }
         return @{Hash=$hashes[$leaf]}
     }
+    function Read-AniTargetInf { return ,$latin.GetBytes($fixture) }
     function Confirm-PredialMigration { throw 'Reached migration check' }
     Invoke-AniTarget $Phase $Inputs $approvedPackages
 }
