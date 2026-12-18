@@ -18,6 +18,7 @@ function Assert-Rejected([scriptblock]$Run,$Pattern) {
     throw "Expected rejection matching $Pattern"
 }
 $OctopusParameters = @{
+    'Noetica.ServerBinRoot'='C:\Synthesys\Server\Bin'
     'Noetica.Inf'='C:\Synthesys\Etc\synthesys.inf'; 'Noetica.AppRoot'='C:\Synthesys\NoeticaAPIs'
     'OutboundANI.ServiceURL'='https://api.outboundiq.cloud/assignment/batch'
     'OutboundANI.ApiKey'='TestSecretOnly'; 'Octopus.Deployment.Tenant.Name'='Sample'
@@ -245,10 +246,60 @@ $validJson = '[ { "Enabled" : true, "Name" : "Do\u004eotCall" }, {"name":"Other"
 Assert-True ((Get-TestPlan $fixture.Replace($dncJson,$validJson)).Dnc -ceq 'DoNotCall') 'strict JSON escapes, casing and multiple steps'
 Assert-Rejected { Get-TestPlan $fixture.Replace('"DoNotCall"','"Do\u0000NotCall"') } 'enabled DNC'
 Assert-Rejected { Get-TestPlan $fixture.Replace('[PredialCheck]','[OtherCheck]') } 'Missing PredialCheck'
+function Test-ManagerRoot {
+    $script:aniServerBin = 'C:\Synthesys\Server\Bin'
+    $manager = @{ExecutablePath='C:\Synthesys\Server\Bin\SynthesysCoreServices.exe';CreationDate=[datetime]::UtcNow.AddHours(-1)}
+    $drives = @('C:')
+    function Get-CimInstance($ClassName) {
+        if ($ClassName -eq 'Win32_Process') { return $manager }
+        foreach ($drive in $drives) { [pscustomobject]@{DeviceID=$drive;DriveType=3} }
+    }
+    function Invoke-CimMethod { return @{ReturnValue=0;Sid='S-1-5-18'} }
+    function Confirm-AniInfIdentity($Path,$Service,$Sid,$Before) {
+        if ($Sid -ne 'S-1-5-18' -or $Before -ne $manager.CreationDate.ToFileTimeUtc() -or
+            $Path -ne $vars['Noetica.Inf']) { throw 'Wrong manager profile check.' }
+        if ($stale) { throw 'Another Server root.' }
+    }
+    $stale = $false
+    Confirm-AniManagerRoot
+    $stale = $true
+    Assert-Rejected { Confirm-AniManagerRoot } 'Another Server root'
+    $drives += 'D:'
+    Assert-Rejected { Confirm-AniManagerRoot } 'single C drive'
+    $manager.ExecutablePath = 'C:\Previous\SynthesysCoreServices.exe'
+    Assert-Rejected { Confirm-AniManagerRoot } 'one SynthesysCoreServices'
+}
+Test-ManagerRoot
 function Test-TargetedRestart {
+    function Confirm-AniManagerRoot {}
+    $script:aniServerBin = Join-Path $dir 'LauncherBin'
+    [void][IO.Directory]::CreateDirectory($script:aniServerBin)
+    $script:aniVerifiedFiles = @{}
+    foreach ($service in 'OutboundANIAPI','PredialCheckApi') {
+        $app = Join-Path $dir $service
+        [void][IO.Directory]::CreateDirectory($app)
+        $dll = Join-Path $app "$service.dll"
+        [IO.File]::WriteAllText($dll,'fixture')
+        $script:aniVerifiedFiles[$service] = @{Path=$dll;Hash=(Get-FileHash -LiteralPath $dll).Hash}
+        $port = if ($service -eq 'OutboundANIAPI') {8122} else {8120}
+        $batch = Join-Path $script:aniServerBin "Start$service.bat"
+        $good = 'cd "' + $app.Substring(2) + '"' + [Environment]::NewLine + 'start "' + $service + '" dotnet ' + $service + '.dll --urls "http://+:' + $port + '"'
+        foreach ($bad in $good.Replace($app.Substring(2),'\Previous'),$good.Replace('.dll','Old.dll'),$good.Replace('http://+:','http://+:9'),($good + [Environment]::NewLine + 'exit')) {
+            [IO.File]::WriteAllText($batch,$bad)
+            Assert-Rejected { Confirm-AniLauncher $service $batch } 'Cannot verify Start'
+        }
+        [IO.File]::WriteAllText($batch,$good)
+        Confirm-AniLauncher $service $batch
+        $shim = Join-Path $app 'dotnet.cmd'
+        [IO.File]::WriteAllText($shim,'fixture')
+        Assert-Rejected { Confirm-AniLauncher $service $batch } 'Cannot verify Start'
+        [IO.File]::Delete($shim)
+        Assert-Rejected { Confirm-AniLauncher $service "C:\Previous\Start$service.bat" } 'Cannot verify Start'
+    }
     $mockState = @{ Status='Running'; Requests=@(); Starts=0; Beat=0; Mode='healthy' }
     $launcher = 'C:\Synthesys\Bin\StartOther.bat'
-    function Get-ItemPropertyValue { return "OutboundANIAPI,ANI,$launcher,30,Running" }
+    $title = 'OutboundANIAPI'
+    function Get-ItemPropertyValue { return "$title,ANI,$launcher,30,Running" }
     function Start-Sleep {}
     function Get-ItemProperty {
         if ($mockState.Mode -eq 'missing') { return [pscustomobject]@{} }
@@ -290,9 +341,16 @@ function Test-TargetedRestart {
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Conflicting Control Program launcher'
     Assert-Rejected { Restart-ManagedApi 'PredialCheckApi' 42 } 'Conflicting Control Program launcher'
     Assert-True ($mockState.Requests.Count -eq 0 -and !$mockState.Starts) 'reject wrong launcher before any control request'
-    $launcher = 'C:\Synthesys\Bin\StartOutboundANIAPI.bat'
+    $launcher = 'C:\Previous\StartOutboundANIAPI.bat'
+    Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Cannot verify Start'
+    Assert-True (!$mockState.Requests.Count) 'wrong launcher directory blocked before stop'
+    $launcher = Join-Path $script:aniServerBin 'StartOutboundANIAPI.bat'
     Assert-True ((Get-ManagedApi 'OutboundANIAPI').UUID -eq 'FAKE-ANI') 'full path to the registered launcher'
     $launcher = 'StartOutboundANIAPI.bat'
+    $title = 'OtherService'
+    Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Conflicting Control Program launcher'
+    Assert-True (!$mockState.Requests.Count) 'alias conflicting with the batch window title is rejected before stop'
+    $title = 'OutboundANIAPI'
     foreach ($mode in 'missing','frozen','busy','late') {
         $mockState.Mode = $mode
         $mockState.Beat = 0
@@ -565,6 +623,9 @@ $hashes=@{
 }
 foreach ($phase in 'Preflight','Configure') {
     $missingFile=$badFile=''
+    $wrong = $vars.Clone()
+    $wrong['Noetica.ServerBinRoot'] = 'C:\Previous\Bin'
+    Assert-Rejected { Test-Install $wrong $phase } 'Noetica.ServerBinRoot'
     Assert-Rejected { Test-Install $vars $phase } 'Reached migration check'
     foreach($fileName in $hashes.Keys) {
         $badFile=$fileName
@@ -1118,6 +1179,12 @@ Test-ExistingRegistrationDrift
 Invoke-TestConfiguration
 Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $written) 'idempotence'
 $vars['OutboundANI.ApiKey']='rotated'
+Assert-Rejected { Invoke-TestConfiguration } 'process start time'
+$script:owners = @(42)
+$script:checkerStart = [datetime]::UtcNow.AddHours(-1)
+Assert-Rejected { Invoke-TestConfiguration } 'INF changed since'
+Assert-True (!$script:restarts.Count -and [IO.File]::ReadAllText($path,$latin) -ceq $written) 'rotation refuses a pending endpoint correction despite matching live names'
+$script:checkerStart = [datetime]::UtcNow.AddHours(1)
 Invoke-TestConfiguration
 Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI') 'key rotation'
 $script:owners = @(42)

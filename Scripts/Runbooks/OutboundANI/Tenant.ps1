@@ -698,6 +698,64 @@ function Save-AniBackup($Path,[byte[]]$Bytes) {
     Write-Host "Encrypted backup for this Windows identity at $file"
 }
 
+function Confirm-AniManagerRoot {
+    # The standard batch uses a drive-relative cd. Support the single-drive
+    # fleet only. Resolve a bare registration against the running manager's
+    # own bin and verify its account selected the same Synthesys installation.
+    $managers = @(Get-CimInstance Win32_Process -Filter "Name = 'SynthesysCoreServices.exe'" -ErrorAction Stop)
+    $expected = Join-Path $script:aniServerBin 'SynthesysCoreServices.exe'
+    if ($managers.Count -ne 1 -or
+        ![string]::Equals($managers[0].ExecutablePath,$expected,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Cannot identify one SynthesysCoreServices process in the reviewed Server\Bin.'
+    }
+    $manager = $managers[0]
+    $owner = Invoke-CimMethod -InputObject $manager -MethodName GetOwnerSid -ErrorAction Stop
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -notmatch '^S-1-\d+(-\d+)+$' -or !$manager.CreationDate) {
+        throw 'Cannot identify the Control Program account or startup time.'
+    }
+    $drives = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -ne 5 -or $_.FileSystem })
+    if ($drives.Count -ne 1 -or $drives[0].DeviceID -ne 'C:') {
+        throw 'The Control Program drive-relative launcher requires a single C drive.'
+    }
+    $started = $manager.CreationDate.ToFileTimeUtc()
+    $null = Confirm-AniInfIdentity $OctopusParameters['Noetica.Inf'] 'SynthesysCoreServices' $owner.Sid -Before $started
+}
+
+function Confirm-AniLauncher($Name,$Registered) {
+    # Accept only the two-line dotnet script emitted by setup-api.ps1.
+    # A matching filename alone does not identify the DLL started by the batch.
+    $file = "Start$Name.bat"
+    $batch = Join-Path $script:aniServerBin $file
+    $reviewed = $script:aniVerifiedFiles[$Name]
+    $app = [IO.Path]::GetDirectoryName($reviewed.Path)
+    $port = if ($Name -eq $aniService) { 8122 } else { 8120 }
+    try {
+        if (![string]::Equals($Registered,$file,[StringComparison]::OrdinalIgnoreCase) -and
+            ![string]::Equals($Registered,$batch,[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Unexpected launcher registration.'
+        }
+        if ([IO.Path]::GetPathRoot($app) -ne [IO.Path]::GetPathRoot($batch)) { throw 'Different working drive.' }
+        foreach ($item in ([IO.Path]::GetDirectoryName($script:aniServerBin)),$script:aniServerBin,$batch,
+                ([IO.Path]::GetDirectoryName($app)),$app,$reviewed.Path) {
+            if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) { throw 'Indirect launch path.' }
+        }
+        if ([IO.Directory]::GetFiles($app,'dotnet.*').Length) { throw 'Local dotnet override.' }
+        $raw = [IO.File]::ReadAllBytes($batch)
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($raw)
+        $lines = $text.TrimEnd([char[]]"`r`n") -split '\r?\n'
+        $directory = 'cd "' + $app.Substring(2) + '"'
+        $start = 'start "' + $Name + '" dotnet ' + $Name + '.dll --urls "http://+:' + $port + '"'
+        if ($text -match '[^\x20-\x7E\r\n]' -or $lines.Count -ne 2 -or
+            ![string]::Equals($lines[0],$directory,[StringComparison]::OrdinalIgnoreCase) -or
+            ![string]::Equals($lines[1],$start,[StringComparison]::OrdinalIgnoreCase) -or
+            (Get-FileHash -LiteralPath $reviewed.Path -Algorithm SHA256 -ErrorAction Stop).Hash -cne $reviewed.Hash) {
+            throw 'Unexpected launch commands or DLL.'
+        }
+    } catch {
+        throw "Cannot verify $file in Noetica.ServerBinRoot. Check the registration, working directory, reviewed DLL and port against setup-api.ps1."
+    }
+}
+
 function Get-ManagedApi($Name) {
     $targets = @(Resolve-Targets -targets @($Name))
     if ($targets.Count -ne 1) { throw "Control Program must list exactly one $Name." }
@@ -706,9 +764,12 @@ function Get-ManagedApi($Name) {
     if ($Name -in $aniService,$checkService) {
         $record = Get-ItemPropertyValue -LiteralPath $script:serviceManager -Name $targets[0].UUID -ErrorAction Stop
         $fields = ([string]$record).Split(',')
-        if ($fields.Count -ne 5 -or ![string]::Equals([IO.Path]::GetFileName($fields[2].Trim()),"Start$Name.bat",[StringComparison]::OrdinalIgnoreCase)) {
+        if ($fields.Count -ne 5 -or ![string]::Equals($fields[0],$Name,[StringComparison]::OrdinalIgnoreCase) -or
+            ![string]::Equals([IO.Path]::GetFileName($fields[2].Trim()),"Start$Name.bat",[StringComparison]::OrdinalIgnoreCase)) {
             throw "Conflicting Control Program launcher for $Name. Verify Start$Name.bat before retrying."
         }
+        Confirm-AniManagerRoot
+        Confirm-AniLauncher $Name $fields[2].Trim()
     }
     return $targets[0]
 }
@@ -979,17 +1040,17 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         $accounts = Get-AniInfOwners $Path
         if ($plan.Values.Count) {
             $after = Get-AniUpdate $plan $Path $before
-            if ($plan.Activate) {
-                $checkerStarted = Confirm-CheckerBaseline $Path
-                if (!$plan.Register) {
-                    Confirm-AniRegistration $plan
-                    if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before cache refresh.' }
-                    Wait-AniControlReady
-                    $checkerStarted = Reset-AniCheckerCache $Path $plan $before $accounts
-                }
-                if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before configuration.' }
+            # The checker caches destinations as well as names. A rotation
+            # must not rely on a healthy name pointing to a different API.
+            $checkerStarted = Confirm-CheckerBaseline $Path
+            if ($plan.Activate -and !$plan.Register) {
+                Confirm-AniRegistration $plan
+                if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before cache refresh.' }
+                Wait-AniControlReady
+                $checkerStarted = Reset-AniCheckerCache $Path $plan $before $accounts
             }
             Wait-AniControlReady
+            if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before configuration.' }
             Save-AniBackup $Path $before
             Write-InfFileSafely -Path $Path -Bytes $after -ExpectedBytes $before
             $written = $true
@@ -1001,7 +1062,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             foreach ($service in $aniService,$checkService) {
                 $null = Confirm-AniInfIdentity $Path $service $accounts[$service]
             }
-            if ($plan.Activate) {
+            if ($written) {
                 $null = Confirm-AniInfIdentity $Path $checkService $accounts[$checkService] -Before $checkerStarted
                 if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before provider startup.' }
             }
@@ -1027,6 +1088,10 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             } finally { $guard.Dispose() }
         }
         Confirm-AniHealth $plan
+        if ($written -and !$plan.Register) {
+            $null = Confirm-AniInfIdentity $Path $checkService $accounts[$checkService] -Before $checkerStarted
+            if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed during provider configuration. Reconcile the ANI destination.' }
+        }
         $null = Get-AniInfOwners $Path
         if ($written -and ![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {
             throw 'INF changed during service validation.'

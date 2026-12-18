@@ -2,6 +2,10 @@
 function Confirm-AniPackages($Vars, $Packages) {
     $verified = @{}
     $root = [string]$Vars['Noetica.AppRoot']
+    $bin = ([string]$Vars['Noetica.ServerBinRoot']).TrimEnd('\')
+    if (![string]::Equals($bin,'C:\Synthesys\Server\Bin',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Review Noetica.ServerBinRoot. Expected the local Synthesys Server\Bin directory.'
+    }
     if ($root.TrimEnd('\') -ne 'C:\Synthesys\NoeticaAPIs') {
         throw 'Review Noetica.AppRoot. Expected the standard Synthesys API directory.'
     }
@@ -29,6 +33,7 @@ function Confirm-AniPackages($Vars, $Packages) {
         Write-Host "Verified $app against $($matchesVersion -join ', ')."
     }
     $script:aniVerifiedFiles = $verified
+    $script:aniServerBin = $bin
 }
 
 function Confirm-DncAvailability($Name) {
@@ -67,8 +72,8 @@ function Invoke-AniTarget($Phase,$Vars,$Packages) {
         throw 'Check HTTPS egress to api.outboundiq.cloud.'
     }
     if ($Phase -eq 'Preflight') {
-        if ($plan.Activate) { $null = Confirm-CheckerBaseline $path }
         if ($plan.Values.Count) {
+            $null = Confirm-CheckerBaseline $path
             $null = Get-AniUpdate $plan $path $before
             Wait-AniControlReady
         }
