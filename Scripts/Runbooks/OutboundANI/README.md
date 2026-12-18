@@ -34,6 +34,8 @@ If a post-write check fails, the runbook attempts to restore the original bytes 
 
 Recovery uses the same startup checks. If a check times out, the runbook records the affected service for manual recovery and continues with any remaining services. It releases the lock at the end of recovery. Restoring an INF that originally lacked a provider URL or key can leave OutboundANIAPI unable to respond to the ping.
 
+If a new registration fails before the runbook restarts PredialCheckApi, recovery still checks the live registrations against the original names. A checker restarted independently may have loaded the temporary registration. If the names differ or cannot be verified, the task flags PredialCheckApi for manual recovery. Compare `/plugins/names` with the original INF before deciding whether to restart the checker.
+
 After any failure or cancellation, check service status and the INF. If there was a conflict, reconcile the encrypted backup with the current file privately before restarting the named services through the Control Program. Verify service health and DNC screening before retrying. Do not attach the INF or decrypted bytes to a task. A new run with unchanged settings will not force restarts.
 
 ## Release review

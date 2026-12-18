@@ -376,6 +376,43 @@ function Test-CheckerReplacement {
     Assert-True ($script:restarts -notcontains 'PredialCheckApi' -and [IO.File]::ReadAllText($path,$latin) -ceq $fixture) 'checker replacement stops restart and restores INF'
 }
 Test-CheckerReplacement
+function Test-IndependentChecker($Scenario) {
+    $testPath = Join-Path $dir "independent-$Scenario.inf"
+    [IO.File]::WriteAllBytes($testPath,$priorBytes)
+    $state = @{Names=@('DoNotCall');Calls=@();Probes=0}
+    function Restart-ManagedApi($Name) {
+        $state.Calls += $Name
+        if ($state.Calls.Count -eq 1 -and $Scenario -eq 'reloaded') {
+            # An external restart reads the temporary INF before ANI is ready.
+            $settings = Get-Settings ([IO.File]::ReadAllBytes($testPath))
+            $state.Names += $settings.PredialCheck.Service2.Split(',')[0]
+        }
+    }
+    function Invoke-RestMethod($Uri) {
+        if ($Uri -eq "$aniPath/ping") {
+            if ($state.Calls.Count -eq 1) { throw 'ANI starting' }
+            return @{payload=@{version='1';name='OutboundANIAPI'}}
+        }
+        if ($Uri -eq "$checker/plugins/names") {
+            $state.Probes++
+            if ($Scenario -eq 'offline') { throw 'No checker response' }
+            return ,$state.Names
+        }
+        throw 'Unexpected request.'
+    }
+    $message = ''
+    try { Invoke-AniConfiguration $testPath $previewPlan $priorBytes }
+    catch { $message = $_.Exception.Message }
+    Assert-True ($message -match 'ping validation failed.*Original INF verified' -and
+        [Linq.Enumerable]::SequenceEqual($priorBytes,[IO.File]::ReadAllBytes($testPath))) "restore disk after failed ANI startup for $Scenario"
+    Assert-True ($state.Probes -eq 1 -and ($state.Calls -join ',') -ceq 'OutboundANIAPI,OutboundANIAPI') "verify checker without restarting it for $Scenario"
+    if ($Scenario -eq 'unchanged') {
+        Assert-True ($message -notmatch 'manual recovery') 'original registration set verified'
+    } else {
+        Assert-True ($message -match 'temporary ANI registration.*manual recovery of PredialCheckApi\.') "flag independent checker for $Scenario"
+    }
+}
+foreach ($scenario in 'reloaded','offline','unchanged') { Test-IndependentChecker $scenario }
 $realAniHealth = (Get-Command Confirm-AniHealth).ScriptBlock
 function Test-AniRecovery($Scenario) {
     $testPath = Join-Path $dir "rollback-$Scenario.inf"
@@ -407,6 +444,7 @@ function Test-AniRecovery($Scenario) {
     $checkerProbes = [Collections.Generic.List[int]]::new()
     $pingProbes = [Collections.Generic.List[int]]::new()
     function Invoke-RestMethod($Uri) {
+        if ($Uri -eq "$checker/plugins/names" -and $Scenario -eq 'beforeChecker') { return ,@('DoNotCall') }
         try { [IO.File]::Open($testPath,'Open','Write','ReadWrite').Dispose() }
         catch [IO.IOException] {
             if ($Uri -eq "$aniPath/ping") {

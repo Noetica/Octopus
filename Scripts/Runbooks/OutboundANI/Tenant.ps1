@@ -507,7 +507,7 @@ function Restart-AniComponent($Service,[string[]]$CheckerNames) {
     }
 }
 
-function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,[string[]]$ExistingNames) {
+function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,$Plan) {
     # A failed compare-and-replace can mean a competing edit, or another
     # process may already have restored the original. Verify the actual file.
     $report = @()
@@ -532,7 +532,7 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,
         }
         $report += 'Original INF verified.'
         foreach ($service in $Touched) {
-            try { Restart-AniComponent $service $ExistingNames }
+            try { Restart-AniComponent $service $Plan.ExistingNames }
             catch {
                 $manual += $service
                 $report += "Recovery restart failed for $service. $($_.Exception.Message)"
@@ -543,6 +543,16 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,
         $manual = $Touched
     } finally {
         if ($guard) { $guard.Dispose() }
+    }
+    # A checker restarted outside this run may have loaded the temporary
+    # registration. Never restart it blindly. Check even after an INF conflict.
+    # Explicitly touched checkers were already probed or marked for recovery.
+    if ($Plan.Register -and $Touched -notcontains $checkService) {
+        try { Confirm-CheckerRegistrations $Plan.ExistingNames }
+        catch {
+            $manual += $checkService
+            $report += 'Cannot confirm the original PredialCheckApi registrations. Check /plugins/names for a temporary ANI registration.'
+        }
     }
     if ($manual.Count) {
         $report += "Reconcile the INF before manual recovery of $($manual -join ', '). Verify DNC screening before retrying."
@@ -609,7 +619,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         $reason = $_.Exception.Message
         if ($written) {
             Write-Warning 'Configuration failed after writing the INF. Checking rollback and service recovery.'
-            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched -ExistingNames $plan.ExistingNames
+            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched -Plan $plan
             $reason += " $recovery"
         }
         throw "OB ANI configuration failed. $reason"
