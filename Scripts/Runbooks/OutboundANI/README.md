@@ -29,7 +29,9 @@
 
 Both target actions check the same prerequisites. The writer plans edits in memory, compares original bytes before replacing the INF and preserves unrelated bytes. The runbook creates a restricted DPAPI backup next to the INF before any configuration write. Keep backups according to the tenant retention policy. Only the same Windows identity on that VM can normally decrypt them.
 
-If a post-write check fails, the runbook attempts to restore the original bytes only if the INF still matches its own write. It attempts to restart services it touched. Inspect service status, DNC availability and the INF after any failure or cancellation. If a competing edit prevented rollback, reconcile the backup with the current file privately before restoring any setting. Do not attach the INF or decrypted bytes to a task. A new run with unchanged settings will not force restarts.
+If a post-write check fails, the runbook attempts to restore the original bytes only if the INF still matches its own write. It preserves competing edits. Before attempting recovery restarts, it verifies the original bytes and holds the file open for reading to prevent further edits during those restarts. If verification fails, it skips automatic restarts. The task reports the original error, rollback problems and any services needing manual recovery.
+
+After any failure or cancellation, check service status and the INF. If there was a conflict, reconcile the encrypted backup with the current file privately before restarting the named services through the Control Program. Verify service health and DNC screening before retrying. Do not attach the INF or decrypted bytes to a task. A new run with unchanged settings will not force restarts.
 
 ## Release review
 

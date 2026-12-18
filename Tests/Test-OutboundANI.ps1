@@ -360,6 +360,69 @@ function Test-CheckerReplacement {
     Assert-True ($script:restarts -notcontains 'PredialCheckApi' -and [IO.File]::ReadAllText($path,$latin) -ceq $fixture) 'checker replacement stops restart and restores INF'
 }
 Test-CheckerReplacement
+function Test-AniRecovery($Scenario) {
+    $testPath = Join-Path $dir "rollback-$Scenario.inf"
+    [IO.File]::WriteAllBytes($testPath,$priorBytes)
+    $competing = $latin.GetBytes($fixture + 'competing-edit')
+    $calls = [Collections.Generic.List[string]]::new()
+    function Restart-ManagedApi($Name) {
+        $calls.Add($Name)
+        if ($calls.Count -le 2) { return }
+        if (![Linq.Enumerable]::SequenceEqual($priorBytes,[IO.File]::ReadAllBytes($testPath))) {
+            throw 'Recovery used the wrong settings.'
+        }
+        if ($Scenario -eq 'restartFailure' -and $Name -eq 'OutboundANIAPI') { throw 'Fake control timeout.' }
+        if ($Scenario -eq 'restored') {
+            # A writer cannot replace verified settings between recovery restarts.
+            try { [IO.File]::WriteAllBytes($testPath,$competing) } catch [IO.IOException] { return }
+            throw 'Recovery allowed an edit.'
+        }
+    }
+    function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
+        if ($DirectOnly) {
+            if ($Scenario -eq 'beforeChecker') { [IO.File]::WriteAllBytes($testPath,$competing) }
+            return
+        }
+        switch ($Scenario) {
+            'afterChecker' { [IO.File]::WriteAllBytes($testPath,$competing) }
+            'lateEdit' { [IO.File]::WriteAllBytes($testPath,$competing); return }
+            'restored' { [IO.File]::WriteAllBytes($testPath,$priorBytes) }
+            'missing' { [IO.File]::Delete($testPath) }
+        }
+        throw 'Original health failure.'
+    }
+    $message = ''
+    try { Invoke-AniConfiguration $testPath $previewPlan $priorBytes }
+    catch { $message = $_.Exception.Message }
+    Assert-True ($message -and $message -notmatch 'TestSecretOnly|competing-edit') "safe error for $Scenario"
+    $both = 'OutboundANIAPI,PredialCheckApi'
+    if ($Scenario -in 'beforeChecker','afterChecker','lateEdit') {
+        $expected = if ($Scenario -eq 'beforeChecker') { 'OutboundANIAPI' } else { $both }
+        $failure = switch ($Scenario) {
+            'beforeChecker' { 'INF changed before checker restart' }
+            'afterChecker' { 'Original health failure' }
+            'lateEdit' { 'INF changed during service validation' }
+        }
+        Assert-True ($message.Contains($failure) -and $message.Contains('Rollback conflict')) "preserve both failures for $Scenario"
+        Assert-True ($message.Contains("manual recovery of $($expected.Replace(',',', ')).") -and ($calls -join ',') -ceq $expected) "only touched services for $Scenario"
+        Assert-True ([Linq.Enumerable]::SequenceEqual($competing,[IO.File]::ReadAllBytes($testPath))) "preserve competing bytes for $Scenario"
+        return
+    }
+    Assert-True ($message.Contains('Original health failure')) "preserve original error for $Scenario"
+    if ($Scenario -eq 'missing') {
+        Assert-True ($message -match 'Rollback write failed.*Cannot verify.*manual recovery of OutboundANIAPI, PredialCheckApi' -and ($calls -join ',') -ceq $both) 'no restart on unreadable INF'
+        return
+    }
+    Assert-True (($calls -join ',') -ceq "$both,$both" -and [Linq.Enumerable]::SequenceEqual($priorBytes,[IO.File]::ReadAllBytes($testPath))) "recover both services against original bytes for $Scenario"
+    if ($Scenario -eq 'restartFailure') {
+        Assert-True ($message -match 'Recovery restart failed for OutboundANIAPI.*Fake control timeout.*manual recovery of OutboundANIAPI\.') 'name only failed recovery and continue with checker'
+    } else {
+        Assert-True ($message.Contains('Original INF verified') -and !$message.Contains('manual recovery')) "verified recovery for $Scenario"
+    }
+}
+foreach ($scenario in 'beforeChecker','afterChecker','lateEdit','missing','restored','restartFailure','normal') {
+    Test-AniRecovery $scenario
+}
 # Simulate drift after planning but before the checker restart.
 $script:liveNames = @('DoNotCall','DncAPI')
 Assert-Rejected { Invoke-AniConfiguration $path $previewPlan $priorBytes } 'registrations differ'

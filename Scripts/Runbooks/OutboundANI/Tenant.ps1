@@ -460,6 +460,49 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
     }
 }
 
+function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched) {
+    # A failed compare-and-replace can mean a competing edit, or another
+    # process may already have restored the original. Verify the actual file.
+    $report = @()
+    try {
+        Write-InfFileSafely -Path $Path -Bytes $Before -ExpectedBytes $After
+    } catch {
+        if ($_.Exception.Message -like '*Another process changed the INF*') {
+            $report += 'Rollback conflict. The competing INF edit was preserved.'
+        } else {
+            $report += "Rollback write failed. $($_.Exception.Message)"
+        }
+    }
+
+    $guard = $null
+    $manual = @()
+    try {
+        # Keep the verified file readable but prevent replacement or writes
+        # while the touched services reload it. Never restart on unknown bytes.
+        $guard = [IO.File]::Open($Path,'Open','Read','Read')
+        if (![Linq.Enumerable]::SequenceEqual($Before,[IO.File]::ReadAllBytes($Path))) {
+            throw 'INF differs from the original.'
+        }
+        $report += 'Original INF verified.'
+        foreach ($service in $Touched) {
+            try { Restart-ManagedApi $service }
+            catch {
+                $manual += $service
+                $report += "Recovery restart failed for $service. $($_.Exception.Message)"
+            }
+        }
+    } catch {
+        $report += "Cannot verify the original INF for recovery. $($_.Exception.Message)"
+        $manual = $Touched
+    } finally {
+        if ($guard) { $guard.Dispose() }
+    }
+    if ($manual.Count) {
+        $report += "Reconcile the INF before manual recovery of $($manual -join ', '). Verify DNC screening before retrying."
+    }
+    return ($report -join ' ')
+}
+
 function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
     $touched = @()
     $written = $false
@@ -487,17 +530,16 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             Restart-ManagedApi $checkService
         }
         Confirm-AniHealth $plan
+        if ($written -and ![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {
+            throw 'INF changed during service validation.'
+        }
 
     } catch {
         $reason = $_.Exception.Message
         if ($written) {
-            Write-Warning 'Post-change validation failed. Restoring previous INF if unchanged.'
-            Write-InfFileSafely -Path $Path -Bytes $before -ExpectedBytes $after
-            $failed = @()
-            foreach ($service in $touched) {
-                try { Restart-ManagedApi $service } catch { $failed += $service }
-            }
-            if ($failed.Count) { throw "Restored INF. Check recovery of $($failed -join ', ') immediately." }
+            Write-Warning 'Configuration failed after writing the INF. Checking rollback and service recovery.'
+            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched
+            $reason += " $recovery"
         }
         throw "OB ANI configuration failed. $reason"
     }
