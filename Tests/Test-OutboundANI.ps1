@@ -381,6 +381,28 @@ function Get-AniApiProcess($Service) {
 function Confirm-AniInfIdentity($Path,$Service,$Sid) { return 'S-1-5-18' }
 [IO.File]::WriteAllBytes($path,$latin.GetBytes($fixture))
 Assert-True ([Linq.Enumerable]::SequenceEqual((Read-AniTargetInf $path),$latin.GetBytes($fixture))) 'Windows profile agrees on DB settings'
+function Test-AniTenantHeader {
+    $inputs = $vars.Clone()
+    $headerPath = Join-Path $dir 'tenant-header.inf'
+    foreach ($invalid in 'Sample Tenant','sample/tenant',('T' + [char]233),('a' * 129)) {
+        $inputs['Octopus.Deployment.Tenant.Name'] = $invalid
+        $bytes = $latin.GetBytes($fixture.Replace('TenantName=Sample',"TenantName=$invalid"))
+        Assert-Rejected { New-AniPlan $inputs $bytes } 'Invalid TenantName for x-tenant-id'
+    }
+    $inputs['Octopus.Deployment.Tenant.Name'] = 'Sample Tenant'
+    $inputs['Tenant.Tenant'] = 'sample/tenant'
+    Assert-Rejected { New-AniPlan $inputs ($latin.GetBytes($fixture.Replace('Sample','sample/tenant'))) } 'Invalid TenantName for x-tenant-id'
+    foreach ($valid in 'Z',('Tenant-1._' + ('a' * 118)),'','   ',$null) {
+        $inputs['Tenant.Tenant'] = $valid
+        $line = if ($null -eq $valid) { '' } else { "TenantName=$valid" }
+        [IO.File]::WriteAllBytes($headerPath,$latin.GetBytes($fixture.Replace('TenantName=Sample',$line)))
+        $plan = New-AniPlan $inputs (Read-AniTargetInf $headerPath)
+        Assert-True ($plan.Register -and $plan.RestartAni) 'valid tenant identifier or blank-name fallback'
+    }
+    [IO.File]::WriteAllBytes($headerPath,$latin.GetBytes($fixture.Replace('TenantName=Sample','TenantName="Sample"')))
+    Assert-Rejected { Read-AniTargetInf $headerPath } 'effective .*TenantName'
+}
+Test-AniTenantHeader
 function Get-ManagedApi($Name) { @{Status='Running'} }
 $script:owners = @(42,42)
 $script:hostNameForTest = 'PredialCheckApi'

@@ -61,7 +61,8 @@ function Get-AniDatabase($Settings) {
 function Read-AniTargetInf($Path) {
     $null = Get-AniInfOwners $Path
     $before = [IO.File]::ReadAllBytes($Path)
-    $db = Get-AniDatabase (Get-Settings $before)
+    $settings = Get-Settings $before
+    $db = Get-AniDatabase $settings
     # PhUtil's InfCache reads these keys via the Windows ANSI profile API.
     if (!('AniDbProfile' -as [type])) {
         Add-Type -ErrorAction Stop -TypeDefinition @'
@@ -80,6 +81,12 @@ public static class AniDbProfile {
         if (!$count -or $count -ge 1023 -or ![string]::Equals($value.ToString(),$db[$key],[StringComparison]::Ordinal)) {
             throw "Cannot verify the effective [DB] $key read by PhUtil."
         }
+    }
+    # PredictiveDialler trims PhoenixInf's value before sending x-tenant-id.
+    $tenant = [Text.StringBuilder]::new(1024)
+    $count = [AniDbProfile]::GetPrivateProfileString('System','TenantName','',$tenant,$tenant.Capacity,$Path)
+    if ($count -ge 1023 -or ![string]::Equals($tenant.ToString().Trim(),[string]$settings.System.TenantName,[StringComparison]::Ordinal)) {
+        throw 'Cannot verify the effective [System] TenantName read by PhUtil.'
     }
     return ,$before
 }
@@ -469,9 +476,16 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         throw 'Unapproved existing OutboundANI ServiceURL. Reconcile the provider endpoint separately before retrying.'
     }
     if (!$inf.System -or !$inf.Predictive) { throw 'Missing [System] or [Predictive] in the target INF.' }
-    # Octopus display names and tenant identifiers need not be the same.
-    if ($inf.System.TenantName -and $inf.System.TenantName -notin @($name,$Vars['Tenant.Tenant'])) {
-        throw 'TenantName mismatch. Check the selected VM.'
+    # Health endpoints bypass tenant validation. Mirror the checker's ASCII
+    # rule for /predial/decide, leaving the dialler's blank-name fallback alone.
+    $tenantName = $inf.System.TenantName
+    if ($tenantName) {
+        if ($tenantName -cnotmatch '\A[A-Za-z0-9_.-]{1,128}\z') {
+            throw 'Invalid TenantName for x-tenant-id. Use 1-128 ASCII letters, digits, hyphens, underscores or periods.'
+        }
+        if ($tenantName -notin @($name,$Vars['Tenant.Tenant'])) {
+            throw 'TenantName mismatch. Check the selected VM.'
+        }
     }
     if ($inf.Predictive.OrchestratorUrl -cne "$checker/predial/decide") {
         throw 'Expected an active local OrchestratorUrl. Review DeployPredialCheck and DNC routing first.'
