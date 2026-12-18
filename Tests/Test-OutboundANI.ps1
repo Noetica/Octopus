@@ -271,7 +271,11 @@ function Test-TargetedRestart {
         if ($Filter -ne 'ProcessId = 42') { throw 'Wrong process query.' }
         if ($mockState.Stuck) { return @{ProcessId=42} }
     }
-    function Get-NetTCPConnection($State) { [pscustomobject]@{LocalPort=8120} }
+    function Get-NetTCPConnection($State,$ErrorAction) {
+        if ($State -or $ErrorAction -ne 'Stop') { throw 'Expected unfiltered query with terminating errors.' }
+        if ($mockState.QueryFailed) { throw 'Listener enumeration failed.' }
+        if (!$mockState.Empty) { [pscustomobject]@{LocalPort=8120;State='Listen'} }
+    }
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Conflicting Control Program launcher'
     Assert-Rejected { Restart-ManagedApi 'PredialCheckApi' 42 } 'Conflicting Control Program launcher'
     Assert-True ($mockState.Requests.Count -eq 0 -and !$mockState.Starts) 'reject wrong launcher before any control request'
@@ -283,6 +287,14 @@ function Test-TargetedRestart {
     $mockState.Stuck = $true
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Cannot confirm process exit'
     Assert-True ($mockState.Starts -eq 1) 'no duplicate start while the old process is still exiting'
+    $mockState.Stuck = $false
+    $mockState.QueryFailed = $true
+    Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' 42 } 'Listener enumeration failed'
+    Assert-True ($mockState.Starts -eq 1) 'no start on failed listener query'
+    $mockState.QueryFailed = $false
+    $mockState.Empty = $true
+    Restart-ManagedApi 'OutboundANIAPI' 42
+    Assert-True ($mockState.Starts -eq 2) 'successful empty listener query permits ANI startup'
     $mockState.Status = 'Starting'
     Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' } 'transitioning'
 }
@@ -778,9 +790,11 @@ Test-UnchangedAniProcess
 function Test-StoppedAniRecovery {
     $fixtureState = @{Port=8120;Starts=0;Reads=0}
     function Get-ManagedApi($Name) { @{Status='Stopped';UUID='FAKE-CHECKER'} }
-    function Get-NetTCPConnection($State) {
-        if ($State -ne 'Listen') { throw 'Expected all listeners.' }
-        [pscustomobject]@{LocalPort=$fixtureState.Port}
+    function Get-NetTCPConnection($State,$ErrorAction) {
+        if ($State -or $ErrorAction -ne 'Stop') { throw 'Expected unfiltered query with terminating errors.' }
+        if ($fixtureState.QueryFailed) { throw 'Listener enumeration failed.' }
+        if ($fixtureState.Port) { [pscustomobject]@{LocalPort=$fixtureState.Port;State='Listen'} }
+        [pscustomobject]@{LocalPort=8120;State='TimeWait'}
     }
     function Get-AniApiProcess($Service) {
         if (!$fixtureState.Starts) { throw 'No process running.' }
@@ -800,9 +814,13 @@ function Test-StoppedAniRecovery {
     $plan = @{ExistingNames=@('DoNotCall')}
     $report = Restore-AniConfiguration $path $original $original @('PredialCheckApi') $plan $accounts
     Assert-True (!$fixtureState.Starts -and $report -match 'manual recovery of PredialCheckApi') 'blocked stopped checker recovery with an occupied port'
-    $fixtureState.Port = 8122
+    $fixtureState.QueryFailed = $true
     $report = Restore-AniConfiguration $path $original $original @('PredialCheckApi') $plan $accounts
-    Assert-True ($fixtureState.Starts -eq 1 -and $fixtureState.Reads -eq 47 -and $report -notmatch 'manual recovery') 'wait for slow checker preload during recovery'
+    Assert-True (!$fixtureState.Starts -and $report -match 'Listener enumeration failed.*manual recovery') 'failed listener query blocks recovery'
+    $fixtureState.QueryFailed = $false
+    $fixtureState.Port = $null
+    $report = Restore-AniConfiguration $path $original $original @('PredialCheckApi') $plan $accounts
+    Assert-True ($fixtureState.Starts -eq 1 -and $fixtureState.Reads -eq 47 -and $report -notmatch 'manual recovery') 'empty listener query allows recovery and slow checker preload'
 }
 Test-StoppedAniRecovery
 function Test-StaleApiShare($Phase) {

@@ -719,8 +719,10 @@ function Start-StoppedAniApi($Name,$Target,[int]$PreviousId) {
     for ($attempt=1; $attempt -le 12; $attempt++) {
         $old = if ($PreviousId) { Get-CimInstance Win32_Process -Filter "ProcessId = $PreviousId" -ErrorAction Stop }
         if (!$old) {
-            $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop)
-            if ($listeners.Count -and $port -notin $listeners.LocalPort) {
+            # A state-filtered CIM query can raise ObjectNotFound when no
+            # sockets match. Filter locally and let real query errors propagate.
+            $listeners = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' })
+            if ($listeners.Count -eq 0 -or $port -notin $listeners.LocalPort) {
                 $current = Get-ManagedApi $Name
                 if (!$Target.UUID -or $current.UUID -ne $Target.UUID -or $current.Status -ne 'Stopped') {
                     throw "Registration or status changed before starting $Name."
