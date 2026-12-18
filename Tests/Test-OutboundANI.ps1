@@ -360,6 +360,7 @@ function Test-CheckerReplacement {
     Assert-True ($script:restarts -notcontains 'PredialCheckApi' -and [IO.File]::ReadAllText($path,$latin) -ceq $fixture) 'checker replacement stops restart and restores INF'
 }
 Test-CheckerReplacement
+$realAniHealth = (Get-Command Confirm-AniHealth).ScriptBlock
 function Test-AniRecovery($Scenario) {
     $testPath = Join-Path $dir "rollback-$Scenario.inf"
     [IO.File]::WriteAllBytes($testPath,$priorBytes)
@@ -383,11 +384,30 @@ function Test-AniRecovery($Scenario) {
             throw 'Recovery allowed an edit.'
         }
     }
-    function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
-        if ($DirectOnly) {
-            if ($Scenario -eq 'beforeChecker') { [IO.File]::WriteAllBytes($testPath,$competing) }
-            return
+    function Confirm-AniRegistration {
+        # This edit occurs after the guarded ANI ping and before the checker restart.
+        if ($Scenario -eq 'beforeChecker') { [IO.File]::WriteAllBytes($testPath,$competing) }
+    }
+    $checkerProbes = [Collections.Generic.List[int]]::new()
+    $pingProbes = [Collections.Generic.List[int]]::new()
+    function Invoke-RestMethod($Uri) {
+        try { [IO.File]::Open($testPath,'Open','Write','ReadWrite').Dispose() }
+        catch [IO.IOException] {
+            if ($Uri -eq "$aniPath/ping") {
+                $pingProbes.Add($calls.Count)
+                if ($Scenario -eq 'unconfigured' -and $calls.Count -eq 3) { throw 'Original settings lack a provider key.' }
+                return @{payload=@{version='1';name='OutboundANIAPI'}}
+            }
+            if ($Uri -ne "$checker/plugins/names") { throw 'Unexpected checker probe.' }
+            $checkerProbes.Add($calls.Count)
+            if ($Scenario -eq 'wrongNames' -and $calls.Count -eq 2) { return ,@('DoNotCall') }
+            if ($calls.Count -eq 2) { return ,@('DoNotCall','OutboundANI') }
+            return ,@('DoNotCall')
         }
+        throw 'API loaded settings without the INF lock.'
+    }
+    function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
+        if ($DirectOnly) { & $realAniHealth -DirectOnly; return }
         switch ($Scenario) {
             'afterChecker' { [IO.File]::WriteAllBytes($testPath,$competing) }
             'lateEdit' { [IO.File]::WriteAllBytes($testPath,$competing); return }
@@ -413,19 +433,29 @@ function Test-AniRecovery($Scenario) {
         Assert-True ([Linq.Enumerable]::SequenceEqual($competing,[IO.File]::ReadAllBytes($testPath))) "preserve competing bytes for $Scenario"
         return
     }
-    Assert-True ($message.Contains('Original health failure')) "preserve original error for $Scenario"
+    if ($Scenario -eq 'wrongNames') {
+        Assert-True ($message.Contains('expected registrations after restart') -and $checkerProbes.Count -eq 13 -and $checkerProbes[-1] -eq 4) 'checker readiness timeout and recovery'
+    } else {
+        Assert-True ($message.Contains('Original health failure')) "preserve original error for $Scenario"
+    }
     if ($Scenario -eq 'missing') {
         Assert-True ($message -match 'Rollback write failed.*Cannot verify.*manual recovery of OutboundANIAPI, PredialCheckApi' -and ($calls -join ',') -ceq $both) 'no restart on unreadable INF'
         return
     }
     Assert-True (($calls -join ',') -ceq "$both,$both" -and [Linq.Enumerable]::SequenceEqual($priorBytes,[IO.File]::ReadAllBytes($testPath))) "recover both services against original bytes for $Scenario"
+    if ($Scenario -ne 'wrongNames') {
+        Assert-True (($checkerProbes -join ',') -eq '2,4') "checker confirms registrations under lock for $Scenario"
+    }
     if ($Scenario -eq 'restartFailure') {
         Assert-True ($message -match 'Recovery restart failed for OutboundANIAPI.*Fake control timeout.*manual recovery of OutboundANIAPI\.') 'name only failed recovery and continue with checker'
+    } elseif ($Scenario -eq 'unconfigured') {
+        Assert-True ($pingProbes.Count -eq 13 -and $message -match 'ping validation failed.*manual recovery of OutboundANIAPI\.') 'failed ANI recovery ping does not skip checker recovery'
     } else {
+        Assert-True (($pingProbes -join ',') -eq '1,3') "direct pings under lock on registration and recovery for $Scenario"
         Assert-True ($message.Contains('Original INF verified') -and !$message.Contains('manual recovery')) "verified recovery for $Scenario"
     }
 }
-foreach ($scenario in 'beforeChecker','afterChecker','lateEdit','missing','restored','restartFailure','normal') {
+foreach ($scenario in 'beforeChecker','afterChecker','lateEdit','missing','restored','restartFailure','normal','wrongNames','unconfigured') {
     Test-AniRecovery $scenario
 }
 # Simulate drift after planning but before the checker restart.
@@ -440,6 +470,78 @@ $script:campaigns.Clear()
 $script:restarts = @()
 Invoke-TestConfiguration
 $written = [IO.File]::ReadAllText($path,$latin)
+function Test-AniFirstPing([switch]$FailRecovery) {
+    # Rotate an existing key. Exercise the real ping retry loop on both the
+    # forward restart and the recovery restart after a final health failure.
+    $testPath = Join-Path $dir "first-ping-$FailRecovery.inf"
+    $original = $latin.GetBytes($written)
+    [IO.File]::WriteAllBytes($testPath,$original)
+    $inputs = $vars.Clone()
+    $inputs['OutboundANI.ApiKey'] = 'NewDummyKey'
+    $rotation = New-AniPlan $inputs $original
+    $probes = @{Restarts=0;Attempts=0;Blocked=0;Cached=@()}
+    function Restart-ManagedApi($Name) {
+        if ($Name -ne 'OutboundANIAPI') { throw 'Unexpected checker restart.' }
+        $probes.Restarts++
+        $probes.Attempts = 0
+    }
+    function Invoke-RestMethod($Uri) {
+        if ($Uri -ne "$aniPath/ping") { throw 'Force final health failure.' }
+        $probes.Attempts++
+        if ($probes.Attempts -le 2 -or $probes.Restarts -eq 2) {
+            try { [IO.File]::WriteAllText($testPath,'competing edit') }
+            catch [IO.IOException] { $probes.Blocked++ }
+            if ($probes.Attempts -eq 1 -or ($FailRecovery -and $probes.Restarts -eq 2)) { throw 'API is starting.' }
+            $settings = Get-Settings ([IO.File]::ReadAllBytes($testPath))
+            $probes.Cached += $settings.OutboundANI.ApiKey
+        }
+        return @{payload=@{version='1';name='OutboundANIAPI'}}
+    }
+    $message = ''
+    try { Invoke-AniConfiguration $testPath $rotation $original }
+    catch { $message = $_.Exception.Message }
+    Assert-True ($message -match 'checker health validation failed' -and $probes.Restarts -eq 2) 'both ANI restarts attempted'
+    Assert-True ([Linq.Enumerable]::SequenceEqual($original,[IO.File]::ReadAllBytes($testPath))) 'competing first-request writes blocked'
+    if ($FailRecovery) {
+        Assert-True ($probes.Blocked -eq 14 -and $message -match 'ping validation failed.*manual recovery of OutboundANIAPI') 'recovery timeout stays guarded and names service'
+    } else {
+        Assert-True ($probes.Blocked -eq 4 -and ($probes.Cached -join ',') -ceq 'NewDummyKey,TestSecretOnly') 'first successful pings load verified settings'
+        Assert-True ($message -notmatch 'manual recovery') 'successful recovery ping'
+    }
+    [IO.File]::Open($testPath,'Open','Write','None').Dispose()
+}
+Test-AniFirstPing
+Test-AniFirstPing -FailRecovery
+function Test-RegistrationOnlyPing {
+    $testPath = Join-Path $dir 'registration-only.inf'
+    $original = $latin.GetBytes(($written -replace '(?m)^Service2=OutboundANI,[^\r\n]*\r?\n?', ''))
+    [IO.File]::WriteAllBytes($testPath,$original)
+    $state = @{Checked=$false; Names=@('DoNotCall')}
+    function Restart-ManagedApi($Name) {
+        if ($Name -ne 'PredialCheckApi' -or !$state.Checked) { throw 'Unexpected restart before direct ping.' }
+        $state.Names += 'OutboundANI'
+    }
+    function Invoke-RestMethod($Uri) {
+        if ($Uri -eq "$checker/plugins/names") { return ,$state.Names }
+        if ($Uri -eq "$aniPath/ping") {
+            if (!$state.Checked) {
+                try { [IO.File]::Open($testPath,'Open','Write','ReadWrite').Dispose() }
+                catch [IO.IOException] { $state.Checked = $true }
+            }
+            return @{payload=@{version='1';name='OutboundANIAPI'}}
+        }
+        if ($Uri -eq "$checker/health/services") {
+            return @{services=@(@{name='OutboundANI';available=$true},@{name='DoNotCall';available=$true})}
+        }
+        throw 'Unexpected request.'
+    }
+    $registration = New-AniPlan $vars $original
+    Invoke-AniConfiguration $testPath $registration $original
+    Assert-True ($registration.Register -and !$registration.Ani -and $state.Checked) 'registration-only first ping is guarded'
+    $noChange = New-AniPlan $vars ([IO.File]::ReadAllBytes($testPath))
+    Assert-Rejected { Invoke-AniConfiguration $testPath $noChange $original } 'INF changed before OutboundANIAPI ping'
+}
+Test-RegistrationOnlyPing
 Assert-True ($written.Contains('Service2=OutboundANI,') -and $written.Contains('ApiKey=TestSecretOnly')) 'registration'
 Assert-True ($written.Contains('Untouched=ABC'+[char]233) -and $written.Contains('DefaultPipeline=[{"name":"DoNotCall","enabled":true,"essential":true}]')) 'encoding and pipeline'
 Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI,PredialCheckApi') 'service order'

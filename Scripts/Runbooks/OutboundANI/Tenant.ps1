@@ -454,13 +454,37 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
             }
             return
         } catch {
-            if ($attempt -eq 12) { throw 'Local OB ANI or checker health validation failed.' }
+            if ($attempt -eq 12) {
+                if ($DirectOnly) { throw 'Local OutboundANIAPI ping validation failed.' }
+                throw 'Local OB ANI or checker health validation failed.'
+            }
             Start-Sleep -Seconds 3
         }
     }
 }
 
-function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched) {
+function Restart-AniComponent($Service,[string[]]$CheckerNames) {
+    # Call only under the verified INF read lock, including during rollback.
+    # Control Program can report Running before either API has read the INF.
+    Restart-ManagedApi $Service
+    if ($Service -eq $aniService) {
+        # The controller resolves the singleton (and caches URL/key) on first use.
+        Confirm-AniHealth -DirectOnly
+        return
+    }
+    # The checker loads its registrations before serving /plugins/names.
+    for ($attempt=1; $attempt -le 12; $attempt++) {
+        try {
+            Confirm-CheckerRegistrations $CheckerNames
+            return
+        } catch {
+            if ($attempt -eq 12) { throw 'PredialCheckApi did not report the expected registrations after restart. Check /plugins/names and the checker logs.' }
+            Start-Sleep -Seconds 3
+        }
+    }
+}
+
+function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,[string[]]$ExistingNames) {
     # A failed compare-and-replace can mean a competing edit, or another
     # process may already have restored the original. Verify the actual file.
     $report = @()
@@ -485,7 +509,7 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched)
         }
         $report += 'Original INF verified.'
         foreach ($service in $Touched) {
-            try { Restart-ManagedApi $service }
+            try { Restart-AniComponent $service $ExistingNames }
             catch {
                 $manual += $service
                 $report += "Recovery restart failed for $service. $($_.Exception.Message)"
@@ -503,12 +527,12 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched)
     return ($report -join ' ')
 }
 
-function Open-AniRestartGuard($Path,[byte[]]$Expected,$Service) {
-    # Keep the validated bytes stable from the check through service startup.
+function Open-AniRestartGuard($Path,[byte[]]$Expected,$Action) {
+    # Keep the validated bytes stable until the API responds with its loaded state.
     $guard = [IO.File]::Open($Path,'Open','Read','Read')
     try {
         if (![Linq.Enumerable]::SequenceEqual($Expected,[IO.File]::ReadAllBytes($Path))) {
-            throw "INF changed before $Service restart."
+            throw "INF changed before $Action."
         }
         return $guard
     } catch {
@@ -520,6 +544,7 @@ function Open-AniRestartGuard($Path,[byte[]]$Expected,$Service) {
 function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
     $touched = @()
     $written = $false
+    $after = $Before
     try {
         if ($plan.Values.Count) {
             $after = Get-AniUpdate $plan $Path $before
@@ -528,14 +553,17 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             Write-InfFileSafely -Path $Path -Bytes $after -ExpectedBytes $before
             $written = $true
         }
-        if ($plan.Ani) {
-            $guard = Open-AniRestartGuard $Path $after $aniService
-            try {
+        # Even a registration-only run may be the API's first request.
+        $action = if ($plan.Ani) { "$aniService restart" } else { "$aniService ping" }
+        $guard = Open-AniRestartGuard $Path $after $action
+        try {
+            if ($plan.Ani) {
                 $touched += $aniService
-                Restart-ManagedApi $aniService
-            } finally { $guard.Dispose() }
-        }
-        Confirm-AniHealth $plan -DirectOnly
+                Restart-AniComponent $aniService
+            } else {
+                Confirm-AniHealth $plan -DirectOnly
+            }
+        } finally { $guard.Dispose() }
         if ($plan.Register) {
             # Provider startup can take time. Recheck the live set, stored pipelines
             # and the exact INF bytes before making the checker reload anything.
@@ -543,10 +571,10 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             if ((Get-CheckerStartTime) -ne $checkerStarted) {
                 throw 'Checker process changed during configuration. Verify its active DNC policy before retrying.'
             }
-            $guard = Open-AniRestartGuard $Path $after 'checker'
+            $guard = Open-AniRestartGuard $Path $after 'checker restart'
             try {
                 $touched += $checkService
-                Restart-ManagedApi $checkService
+                Restart-AniComponent $checkService ($plan.ExistingNames + $plan.Name)
             } finally { $guard.Dispose() }
         }
         Confirm-AniHealth $plan
@@ -558,7 +586,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         $reason = $_.Exception.Message
         if ($written) {
             Write-Warning 'Configuration failed after writing the INF. Checking rollback and service recovery.'
-            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched
+            $recovery = Restore-AniConfiguration -Path $Path -Before $before -After $after -Touched $touched -ExistingNames $plan.ExistingNames
             $reason += " $recovery"
         }
         throw "OB ANI configuration failed. $reason"
