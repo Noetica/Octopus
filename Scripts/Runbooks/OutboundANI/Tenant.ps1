@@ -222,6 +222,60 @@ function Confirm-CheckerRegistrations([string[]]$Expected) {
     if ($remaining.Count) { throw $mismatch }
 }
 
+function Get-CheckerStartTime {
+    # Multiple IPv4/IPv6 sockets are fine only if they have a single owner.
+    try {
+        $owners = @(Get-NetTCPConnection -LocalPort 8120 -State Listen -ErrorAction Stop |
+            Select-Object -ExpandProperty OwningProcess -Unique)
+        if ($owners.Count -ne 1 -or $owners[0] -le 0) { throw 'Ambiguous listener.' }
+        $process = Get-Process -Id $owners[0] -ErrorAction Stop
+        if ($process.ProcessName -notin 'PredialCheckApi','dotnet') { throw 'Unknown host.' }
+        $started = $process.StartTime.ToFileTimeUtc()
+        if ($started -le 0) { throw 'Unknown start time.' }
+        return $started
+    } catch { throw 'Cannot establish the PredialCheckApi process start time. Check the listener on port 8120 and process permissions.' }
+}
+
+function Confirm-CheckerBaseline($Path) {
+    # No live policy endpoint exists. Only reload an INF that predates checker
+    # startup. Include NTFS ChangeTime to catch copies with preserved timestamps.
+    $started = Get-CheckerStartTime
+    $file = $null
+    try {
+        if (!('AniFileInfo' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class AniFileInfo {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileBasicInfo {
+        public long Created, Accessed, Written, Changed;
+        public uint Attributes;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(
+        SafeFileHandle file, int infoClass, out FileBasicInfo info, int size);
+    public static long LastChange(SafeFileHandle file) {
+        FileBasicInfo info;
+        if (!GetFileInformationByHandleEx(file, 0, out info, Marshal.SizeOf(typeof(FileBasicInfo))) ||
+            info.Created <= 0 || info.Written <= 0 || info.Changed <= 0)
+            throw new InvalidOperationException("Missing INF timestamps.");
+        return Math.Max(info.Created, Math.Max(info.Written, info.Changed));
+    }
+}
+'@
+        }
+        $file = [IO.File]::Open($Path,'Open','Read','Read')
+        $changed = [AniFileInfo]::LastChange($file.SafeFileHandle)
+    } catch { throw 'Cannot establish INF change time. Verify file access and Windows file metadata before registration.' }
+    finally { if ($file) { $file.Dispose() } }
+    if ($changed -ge $started) {
+        throw 'INF changed since PredialCheckApi started. Reconcile pending checker settings and verify DNC policy separately before retrying.'
+    }
+    return $started
+}
+
 function Confirm-AniRegistration($Plan) {
     Confirm-StoredAniPipelines $Plan.Name
     Confirm-CheckerRegistrations $Plan.ExistingNames
@@ -412,6 +466,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
     try {
         if ($plan.Values.Count) {
             $after = Get-AniUpdate $plan $Path $before
+            if ($plan.Register) { $checkerStarted = Confirm-CheckerBaseline $Path }
             Save-AniBackup $Path $before
             Write-InfFileSafely -Path $Path -Bytes $after -ExpectedBytes $before
             $written = $true
@@ -422,6 +477,9 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             # Provider startup can take time. Recheck the live set, stored pipelines
             # and the exact INF bytes before making the checker reload anything.
             Confirm-AniRegistration $plan
+            if ((Get-CheckerStartTime) -ne $checkerStarted) {
+                throw 'Checker process changed during configuration. Verify its active DNC policy before retrying.'
+            }
             if (![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {
                 throw 'INF changed before checker restart.'
             }

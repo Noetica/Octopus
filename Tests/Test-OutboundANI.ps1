@@ -225,6 +225,27 @@ function Test-TargetedRestart {
 }
 Test-TargetedRestart
 function Get-ManagedApi($Name) { @{Status='Running'} }
+$script:owners = @(42,42)
+$script:hostNameForTest = 'PredialCheckApi'
+$script:checkerStart = [datetime]::UtcNow.AddHours(1)
+function Get-NetTCPConnection($LocalPort,$State) {
+    if ($LocalPort -ne 8120 -or $State -ne 'Listen') { throw 'Unexpected listener query' }
+    foreach ($owner in $script:owners) { [pscustomobject]@{OwningProcess=$owner} }
+}
+function Get-Process($Id) {
+    if ($Id -ne 42) { throw 'Unknown process' }
+    [pscustomobject]@{ProcessName=$script:hostNameForTest;StartTime=$script:checkerStart}
+}
+Assert-True ((Get-CheckerStartTime) -eq $script:checkerStart.ToFileTimeUtc()) 'single listener owner on IPv4 and IPv6'
+$script:owners = @()
+Assert-Rejected { Get-CheckerStartTime } 'process start time'
+$script:owners = @(42,43)
+Assert-Rejected { Get-CheckerStartTime } 'process start time'
+$script:owners = @(42)
+$script:hostNameForTest = 'Unexpected'
+Assert-Rejected { Get-CheckerStartTime } 'process start time'
+$script:hostNameForTest = 'dotnet'
+Assert-Rejected { Confirm-CheckerBaseline "$dir\missing.inf" } 'INF change time'
 function Restart-ManagedApi($Name) {
     $script:restarts += $Name
     if ($Name -eq 'PredialCheckApi') { $script:liveNames = @('DoNotCall','OutboundANI') }
@@ -315,6 +336,30 @@ function Invoke-TestConfiguration {
     $plan = New-AniPlan $vars $before
     Invoke-AniConfiguration $path $plan $before
 }
+# The live service names and health stay the same after a pending DNC policy edit.
+$pending = $fixture.Replace('"essential":true','"essential":false')
+[IO.File]::WriteAllBytes($path,$latin.GetBytes($pending))
+$script:checkerStart = [datetime]::UtcNow.AddHours(-1)
+Assert-Rejected { Confirm-CheckerBaseline $path } 'INF changed since'
+Assert-Rejected { Invoke-TestConfiguration } 'INF changed since'
+Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $pending) 'pending DNC change blocks before mutation'
+# Simulate a replacement that preserves both ordinary timestamps. Check real NTFS metadata.
+[IO.File]::SetCreationTimeUtc($path,$script:checkerStart.AddDays(-1))
+[IO.File]::SetLastWriteTimeUtc($path,$script:checkerStart.AddDays(-1))
+Assert-Rejected { Confirm-CheckerBaseline $path } 'INF changed since'
+$script:checkerStart = [datetime]::UtcNow.AddHours(1)
+Assert-True ((Confirm-CheckerBaseline $path) -eq $script:checkerStart.ToFileTimeUtc()) 'established nonessential policy is supported'
+[IO.File]::WriteAllBytes($path,$priorBytes)
+function Test-CheckerReplacement {
+    $script:startQueries = 0
+    function Get-CheckerStartTime {
+        $script:startQueries++
+        return $script:checkerStart.AddSeconds($script:startQueries).ToFileTimeUtc()
+    }
+    Assert-Rejected { Invoke-TestConfiguration } 'Checker process changed'
+    Assert-True ($script:restarts -notcontains 'PredialCheckApi' -and [IO.File]::ReadAllText($path,$latin) -ceq $fixture) 'checker replacement stops restart and restores INF'
+}
+Test-CheckerReplacement
 # Simulate drift after planning but before the checker restart.
 $script:liveNames = @('DoNotCall','DncAPI')
 Assert-Rejected { Invoke-AniConfiguration $path $previewPlan $priorBytes } 'registrations differ'
@@ -341,12 +386,14 @@ $script:aliasHealthy = $true
 Confirm-AniHealth $bothPlan
 $script:liveNames = @('DoNotCall','OutboundANI')
 $script:restarts=@()
+$script:owners = @()
 [void]$script:lists.Rows.Add($hidden)
 Invoke-TestConfiguration
 Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $written) 'idempotence'
 $vars['OutboundANI.ApiKey']='rotated'
 Invoke-TestConfiguration
 Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI') 'key rotation'
+$script:owners = @(42)
 $script:lists.Clear()
 $prior = [IO.File]::ReadAllText($path,$latin)
 $vars['OutboundANI.ApiKey']='bad'
