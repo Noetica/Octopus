@@ -161,9 +161,11 @@ foreach ($wrongUrl in 'http://localhost:8110/noetica/api/CLIRotation/predialchec
     Assert-Rejected { Get-TestPlan $fixture.Replace($dncUrl,$wrongUrl) } 'Unexpected DNC endpoint'
 }
 Assert-Rejected { Get-TestPlan $fixture.Replace('Service1=DoNotCall,','Service1="DoNotCall,') } 'Ambiguous CSV'
-foreach ($entry in ('"DoNotCall","'+$dncUrl+'"'),('"DoNotCall",'+$dncUrl+',"Phone Home"')) {
+foreach ($entry in ('"DoNotCall","'+$dncUrl+'"'),('"DoNotCall",'+$dncUrl+',"Phone Home"'),
+        ('"DoNotCall",'+$dncUrl),(' "DoNotCall" ,'+$dncUrl+',extra'),("'DoNotCall',"+$dncUrl)) {
     Assert-Rejected { Get-TestPlan $fixture.Replace("DoNotCall,$dncUrl",$entry) } 'Ambiguous CSV'
 }
+Assert-Rejected { Get-TestPlan $fixture.Replace('DoNotCall','DncAPI').Replace('Service1=DncAPI,','Service1="DncAPI",') } 'Ambiguous CSV'
 Assert-True ((Get-TestPlan $fixture.Replace($dncUrl,('"'+$dncUrl+'","Phone Home"'))).Register) 'quoted DNC URL with extra parameter'
 $hidden = '<CampaignAdditional><Attribute PredialPipeline="[{&quot;Name&quot;:&quot;Outbound\u0041NI&quot;,&quot;Enabled&quot;:true}]" /></CampaignAdditional>'
 foreach ($row in '<CampaignAdditional/>','<Additional><Attribute PredialPipeline="[]" /></Additional>',$hidden.Replace('true','false'),$hidden.Replace('Outbound','Other')) {
@@ -319,6 +321,41 @@ function Test-AniInstallation {
     }
 }
 Test-AniInstallation
+function Test-ServerSelection {
+    # Exercise the actual Windows timestamp API without modifying any key.
+    $software = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software')
+    try {
+        $time = Get-AniRegistryWriteTime $software
+        Assert-True ($time -gt 0 -and $time -le [datetime]::UtcNow.ToFileTimeUtc()) 'native registry timestamp in FILETIME units'
+    } finally { $software.Dispose() }
+    $rootKey = [pscustomobject]@{Changed=1;Children=@{};Server=$null}
+    $node = $rootKey
+    foreach ($part in 'SOFTWARE','Noetica','Synthesys',$null) {
+        $node | Add-Member ScriptMethod Dispose {}
+        $node | Add-Member ScriptMethod OpenSubKey { param($name) return $this.Children[$name] }
+        $node | Add-Member ScriptMethod GetValue { return $this.Server }
+        if ($part) {
+            $node.Children[$part] = [pscustomobject]@{Changed=1;Children=@{};Server=$null}
+            $node = $node.Children[$part]
+        }
+    }
+    function Get-AniRegistryWriteTime($Key) { return $Key.Changed }
+    $node.Server = 'C:\Synthesys\'
+    Assert-True ((Read-AniServerValue $rootKey 10) -ceq $node.Server) 'unchanged registry path before startup'
+    foreach ($nodeTime in 0,10,11) {
+        $node.Changed = $nodeTime
+        Assert-Rejected { Read-AniServerValue $rootKey 10 } 'startup Server selection'
+    }
+    $node.Server = $null
+    Assert-Rejected { Read-AniServerValue $rootKey 10 } 'startup Server selection'
+    $parentKey = $rootKey.Children.SOFTWARE.Children.Noetica
+    $parentKey.Children.Clear()
+    $parentKey.Changed = 11
+    Assert-Rejected { Read-AniServerValue $rootKey 10 } 'startup Server selection'
+    $parentKey.Changed = 1
+    Assert-True ($null -eq (Read-AniServerValue $rootKey 10)) 'long absent user override permits machine fallback'
+}
+Test-ServerSelection
 function Test-PhUtilIdentity {
     # Real Windows file IDs, fake API owners and registry values.
     $primary = "$dir\primary\"
@@ -328,6 +365,25 @@ function Test-PhUtilIdentity {
         [IO.File]::WriteAllText($root+'etc\synthesys.inf','identical')
     }
     $local = $primary+'etc\synthesys.inf'
+    $shareState = [pscustomobject]@{Changed=1;Path=$primary;Live=$primary}
+    $shareState | Add-Member ScriptMethod GetValue { return ,([string[]]@('Type=0',("Path="+$this.Path))) }
+    $shareState | Add-Member ScriptMethod Dispose {}
+    function Get-AniShareKey { return $shareState }
+    function Get-AniRegistryWriteTime($Key) { return $Key.Changed }
+    function Get-SmbShare($Name) {
+        if ($Name -ne 'Synthesys') { throw 'Unexpected share' }
+        [pscustomobject]@{Path=$shareState.Live}
+    }
+    $unc = '\\localhost\Synthesys\'
+    Confirm-AniStartupPath $local $unc 10
+    $shareState.Changed = 11
+    Assert-Rejected { Confirm-AniStartupPath $local $unc 10 } 'share history'
+    $shareState.Changed = 1
+    $shareState.Live = $copy
+    Assert-Rejected { Confirm-AniStartupPath $local $unc 10 } 'share mapping'
+    $shareState.Path = $copy
+    Assert-Rejected { Confirm-AniStartupPath $local $unc 10 } 'startup location'
+    Assert-Rejected { Confirm-AniStartupPath $local '\\remote-host\Synthesys\' 10 } 'share host'
     $userPaths = @{}
     $machine = $primary
     function Get-NetTCPConnection($LocalPort,$State) {
@@ -344,10 +400,23 @@ function Test-PhUtilIdentity {
         if ($MethodName -ne 'GetOwnerSid') { throw 'Wrong owner query' }
         return @{ReturnValue=0;Sid="S-1-5-$($InputObject.Id)"}
     }
-    function Get-AniRegistryServer($Sid) {
+    $selection = @{User=1;Machine=1}
+    function Get-AniRegistryServer($Sid,$Before) {
+        $time = if ($Sid) { $selection.User } else { $selection.Machine }
+        if ($Before -and $time -ge $Before) { throw 'Registry selection changed' }
         if (!$Sid) { return $machine }
         return $userPaths[$Sid]
     }
+    $selection.Machine = 11
+    Assert-Rejected { Confirm-AniInfIdentity $local $checkService -Before 10 } 'startup registry selection'
+    $userPaths['S-1-5-20'] = $primary
+    Assert-True ((Confirm-AniInfIdentity $local $checkService -Before 10) -eq 'S-1-5-20') 'stable user override ignores unused machine path'
+    $selection.User = 11
+    Assert-Rejected { Confirm-AniInfIdentity $local $checkService -Before 10 } 'startup registry selection'
+    $userPaths.Clear()
+    $selection.Machine = 1
+    Assert-Rejected { Confirm-AniInfIdentity $local $checkService -Before 10 } 'startup registry selection'
+    $selection.User = 1
     $accounts = Get-AniInfOwners $local
     Assert-True ($accounts.OutboundANIAPI -eq 'S-1-5-22' -and $accounts.PredialCheckApi -eq 'S-1-5-20') 'both API owners use machine fallback'
     foreach ($service in $aniService,$checkService) {
@@ -716,6 +785,7 @@ function Test-StoppedAniRecovery {
     function Get-AniApiProcess($Service) {
         if (!$fixtureState.Starts) { throw 'No process running.' }
         $fixtureState.Reads++
+        if ($fixtureState.Reads -le 45) { throw 'Preloading pipelines.' }
         [pscustomobject]@{Sid='S-1-5-18';ProcessId=55}
     }
     function Start-Target($target) {
@@ -732,7 +802,7 @@ function Test-StoppedAniRecovery {
     Assert-True (!$fixtureState.Starts -and $report -match 'manual recovery of PredialCheckApi') 'blocked stopped checker recovery with an occupied port'
     $fixtureState.Port = 8122
     $report = Restore-AniConfiguration $path $original $original @('PredialCheckApi') $plan $accounts
-    Assert-True ($fixtureState.Starts -eq 1 -and $fixtureState.Reads -eq 2 -and $report -notmatch 'manual recovery') 'start and verify a stopped checker after restoring the INF'
+    Assert-True ($fixtureState.Starts -eq 1 -and $fixtureState.Reads -eq 47 -and $report -notmatch 'manual recovery') 'wait for slow checker preload during recovery'
 }
 Test-StoppedAniRecovery
 function Test-StaleApiShare($Phase) {
@@ -751,7 +821,8 @@ function Test-StaleApiShare($Phase) {
         }
         return 'S-1-5-18'
     }
-    Assert-Rejected { Invoke-AniConfiguration $testPath $rotation $original } 'Different PhUtil INF'
+    $reason = if ($Phase -eq 'after') { 'Different PhUtil INF.*manual recovery of OutboundANIAPI' } else { 'Different PhUtil INF' }
+    Assert-Rejected { Invoke-AniConfiguration $testPath $rotation $original } $reason
     Assert-True ($state.Restarts -eq 0 -and [Linq.Enumerable]::SequenceEqual($original,[IO.File]::ReadAllBytes($testPath))) "no service restart on identity mismatch $Phase replacement"
 }
 Test-StaleApiShare before
@@ -892,6 +963,73 @@ $script:aliasHealthy = $true
 Confirm-AniHealth $bothPlan
 $script:liveNames = @('DoNotCall','OutboundANI')
 $script:restarts=@()
+function Test-FirstProviderSettings {
+    $testPath = Join-Path $dir 'first-key.inf'
+    $absent = $written.Replace('ApiKey=TestSecretOnly','')
+    $bytes = $latin.GetBytes($absent)
+    [IO.File]::WriteAllBytes($testPath,$bytes)
+    foreach ($text in $absent,$written.Replace('ApiKey=TestSecretOnly','ApiKey=   '),
+            $written.Replace('ApiKey=TestSecretOnly','ApiKey=""'),$written.Replace($vars['OutboundANI.ServiceURL'],'')) {
+        $initial = Get-TestPlan $text
+        Assert-True ($initial.Activate -and !$initial.Register -and $initial.RestartAni) 'first key or URL activates existing registration'
+        $enabled = $text.Replace('DefaultPipeline=[','DefaultPipeline=[{"name":"OutboundANI","enabled":true},')
+        Assert-Rejected { Get-TestPlan $enabled } 'Default pipeline would activate'
+    }
+    $candidate = Get-TestPlan $absent
+    foreach ($table in $script:lists,$script:campaigns) {
+        [void]$table.Rows.Add($hidden)
+        Assert-Rejected { Get-TestPlan $absent } 'activate a stored OB ANI'
+        Assert-Rejected { Invoke-AniConfiguration $testPath $candidate $bytes } 'activate a stored OB ANI'
+        $table.Clear()
+    }
+    $script:checkerStart = [datetime]::UtcNow.AddHours(-1)
+    Assert-Rejected { Invoke-AniConfiguration $testPath $candidate $bytes } 'INF changed since'
+    $script:checkerStart = [datetime]::UtcNow.AddHours(1)
+    $state = @{Stale=$true}
+    function Confirm-AniInfIdentity($Path,$Service,$Sid,$Before) {
+        if ($Before -and $state.Stale) { throw 'Unknown startup registry selection' }
+        return 'S-1-5-18'
+    }
+    Assert-Rejected { Invoke-AniConfiguration $testPath $candidate $bytes } 'startup registry selection'
+    Assert-True (!$script:restarts.Count -and !(Test-Path "$testPath.*.dpapi") -and
+        [Linq.Enumerable]::SequenceEqual($bytes,[IO.File]::ReadAllBytes($testPath))) 'no write, restart or backup on unsafe initialization'
+    $state.Stale = $false
+    $state.Pending = $true
+    $state.CacheEnabled = $true
+    function Restart-ManagedApi($Name) {
+        $script:fakePid++
+        $script:restarts += $Name
+        $original = [Linq.Enumerable]::SequenceEqual($bytes,[IO.File]::ReadAllBytes($testPath))
+        if ($Name -eq 'PredialCheckApi') {
+            if (!$original) { throw 'Checker restarted after exposing the first key.' }
+            if ($state.Failures -gt 0) {
+                $state.Failures--
+                throw 'Simulated checker refresh failure.'
+            }
+            $state.CacheEnabled = $false
+            if ($state.Pending) { [void]$script:lists.Rows.Add($hidden) }
+        } elseif ($state.CacheEnabled -or $original) { throw 'ANI started before the cache was cleared and key written.' }
+    }
+    Assert-Rejected { Invoke-AniConfiguration $testPath $candidate $bytes } 'activate a stored OB ANI'
+    Assert-True (($script:restarts -join ',') -ceq 'PredialCheckApi' -and
+        [Linq.Enumerable]::SequenceEqual($bytes,[IO.File]::ReadAllBytes($testPath))) 'recheck stored policy after refresh before key write'
+    $script:lists.Clear()
+    $state.Pending = $false
+    foreach ($failures in 1,2) {
+        $script:restarts = @()
+        $state.Failures = $failures
+        $reason = if ($failures -eq 1) { 'Checker restarted on the original INF' } else { 'Manually verify PredialCheckApi' }
+        Assert-Rejected { Invoke-AniConfiguration $testPath $candidate $bytes } $reason
+        Assert-True (($script:restarts -join ',') -ceq 'PredialCheckApi,PredialCheckApi' -and
+            [Linq.Enumerable]::SequenceEqual($bytes,[IO.File]::ReadAllBytes($testPath))) 'failed refresh leaves first key unwritten even after successful recovery'
+    }
+    $state.CacheEnabled = $true
+    $script:restarts = @()
+    Invoke-AniConfiguration $testPath $candidate $bytes
+    Assert-True (($script:restarts -join ',') -ceq 'PredialCheckApi,OutboundANIAPI' -and !$state.CacheEnabled) 'first key clears cached list steps before ANI startup'
+    $script:restarts = @()
+}
+Test-FirstProviderSettings
 $script:owners = @()
 [void]$script:lists.Rows.Add($hidden)
 function Test-ExistingRegistrationDrift {

@@ -343,9 +343,60 @@ function Get-AniApiProcess($Service) {
     return [pscustomobject]@{Sid=$owner.Sid;ProcessId=$process.ProcessId}
 }
 
-function Get-AniRegistryServer([string]$Sid) {
+function Get-AniRegistryWriteTime($Key) {
+    if (!('AniRegistryInfo' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class AniRegistryInfo {
+    [DllImport("advapi32.dll", EntryPoint="RegQueryInfoKeyW", ExactSpelling=true)]
+    private static extern int Query(SafeRegistryHandle key, IntPtr cls, IntPtr clsLen,
+        IntPtr reserved, IntPtr subKeys, IntPtr maxSubKey, IntPtr maxClass, IntPtr values,
+        IntPtr maxName, IntPtr maxValue, IntPtr security, out long lastWrite);
+    public static long LastWrite(SafeRegistryHandle key) {
+        long changed;
+        IntPtr n = IntPtr.Zero;
+        if (Query(key,n,n,n,n,n,n,n,n,n,n,out changed) != 0 || changed <= 0)
+            throw new InvalidOperationException("Registry last-write time unavailable.");
+        return changed;
+    }
+}
+'@
+    }
+    return [AniRegistryInfo]::LastWrite($Key.Handle)
+}
+
+function Read-AniServerValue($Profile,[long]$Before) {
+    # A missing per-user override today does not prove it was missing at
+    # startup. Deleting the key updates its nearest surviving parent.
+    $parent = $Profile
+    try {
+        foreach ($part in 'SOFTWARE','Noetica','Synthesys') {
+            $child = $parent.OpenSubKey($part)
+            if (!$child) { break }
+            if ($parent -ne $Profile) { $parent.Dispose() }
+            $parent = $child
+        }
+        if ($Before) {
+            $changed = Get-AniRegistryWriteTime $parent
+            if ($changed -le 0 -or $changed -ge $Before) {
+                throw 'Cannot establish the startup Server selection.'
+            }
+        }
+        if (!$child) { return $null }
+        $value = $parent.GetValue('Server',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $value) { return $null }
+        if ($value -isnot [string] -or $value.Contains('%')) { throw 'Cannot resolve the service account Server value.' }
+        return $value
+    } finally {
+        if ($parent -ne $Profile) { $parent.Dispose() }
+    }
+}
+
+function Get-AniRegistryServer([string]$Sid,[long]$Before) {
     # HKCU means the managed process's user, not the Octopus worker.
-    $hive = $profile = $key = $null
+    $hive = $profile = $null
     try {
         if ($Sid) {
             $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users','Registry32')
@@ -354,31 +405,66 @@ function Get-AniRegistryServer([string]$Sid) {
         } else {
             $profile = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry32')
         }
-        $key = $profile.OpenSubKey('SOFTWARE\Noetica\Synthesys')
-        if (!$key) { return $null }
-        $value = $key.GetValue('Server',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if ($null -eq $value) { return $null }
-        if ($value -isnot [string] -or $value.Contains('%')) { throw 'Cannot resolve the service account Server value.' }
-        return $value
+        return Read-AniServerValue $profile $Before
     } finally {
-        if ($key) { $key.Dispose() }
         if ($profile) { $profile.Dispose() }
         if ($hive) { $hive.Dispose() }
     }
 }
 
-function Confirm-AniInfIdentity($Path,$Service,[string]$Sid) {
+function Get-AniShareKey {
+    return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\LanmanServer\Shares')
+}
+
+function Get-AniLocalShareRoot($Name,[long]$Before) {
+    # A share can be repointed without modifying the Synthesys registry key
+    # or either INF. Require the persistent and live local mappings to agree.
+    $shares = Get-AniShareKey
+    try {
+        if (!$shares) { throw 'Missing share history.' }
+        $changed = Get-AniRegistryWriteTime $shares
+        if ($changed -le 0 -or $changed -ge $Before) { throw 'Unverified share history.' }
+        $record = $shares.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $paths = @($record | Where-Object { $_ -match '^Path=' })
+        $live = @(Get-SmbShare -Name $Name -ErrorAction Stop)
+        if ($record -isnot [string[]] -or $paths.Count -ne 1 -or $live.Count -ne 1 -or
+            ![string]::Equals($paths[0].Substring(5),$live[0].Path,[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Unverified local share mapping.'
+        }
+        return $live[0].Path
+    } finally { if ($shares) { $shares.Dispose() } }
+}
+
+function Confirm-AniStartupPath($Path,$Server,[long]$Before) {
+    $etc = [IO.Path]::GetDirectoryName($Path)
+    $root = [IO.Path]::GetDirectoryName($etc)
+    if ($Server -match '\A\\\\([^\\]+)\\([^\\]+)\\\z') {
+        if ($Matches[1] -notin 'localhost',$env:COMPUTERNAME) { throw 'Unknown share host.' }
+        $source = Get-AniLocalShareRoot $Matches[2] $Before
+    } else { $source = $Server }
+    if (![string]::Equals($source.TrimEnd('\'),$root,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unverified startup location.'
+    }
+    foreach ($item in $root,$etc,$Path) {
+        if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Indirect startup location.'
+        }
+    }
+}
+
+function Confirm-AniInfIdentity($Path,$Service,[string]$Sid,[long]$Before) {
     if (!$Sid) {
         try { $Sid = (Get-AniApiProcess $Service).Sid }
         catch { throw "Cannot verify the running $Service package and owner. Check the listener, loaded module path, SHA-256 and process permissions." }
     }
     try {
-        $server = Get-AniRegistryServer $Sid
-        if ($null -eq $server) { $server = Get-AniRegistryServer }
+        $server = Get-AniRegistryServer $Sid -Before $Before
+        if ($null -eq $server) { $server = Get-AniRegistryServer -Before $Before }
         # LegacyInf concatenates the suffix, so do not repair a missing separator.
         if ($server -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)' -or !$server.EndsWith('\')) {
             throw 'Missing or invalid Server path.'
         }
+        if ($Before) { Confirm-AniStartupPath $Path $server $Before }
         $effective = $server + 'etc\synthesys.inf'
         $identity = Get-FileIdentity $Path
         if (!$identity -or $identity -match ':0+$' -or $identity -cne (Get-FileIdentity $effective)) {
@@ -386,6 +472,9 @@ function Confirm-AniInfIdentity($Path,$Service,[string]$Sid) {
         }
         return $Sid
     } catch {
+        if ($Before) {
+            throw "Cannot verify the startup registry selection for $Service. Reconcile the checker INF and DNC policy separately before retrying."
+        }
         throw "Cannot verify the effective PhUtil INF for $Service. Check the listener owner, 32-bit user and machine Server values and share access."
     }
 }
@@ -449,13 +538,13 @@ public static class AniFileInfo {
     if ($changed -ge $started) {
         throw 'INF changed since PredialCheckApi started. Reconcile pending checker settings and verify DNC policy separately before retrying.'
     }
+    $null = Confirm-AniInfIdentity $Path $checkService -Before $started
     return $started
 }
 
 function Confirm-AniRegistration($Plan) {
-    # Only a new registration can activate hidden steps. Every run requires
-    # the complete running set to match the pre-change INF, including rotations.
-    if ($Plan.Register) { Confirm-StoredAniPipelines $Plan.Name $Plan.Database }
+    # Providing the first credentials can activate an existing registration.
+    if ($Plan.Activate) { Confirm-StoredAniPipelines $Plan.Name $Plan.Database }
     Confirm-CheckerRegistrations $Plan.ExistingNames
 }
 
@@ -505,11 +594,13 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         }
         $fields = $check[$k].Split(',')
         if ($fields.Count -lt 2) { throw "Malformed $k." }
-        # An unmatched quote would change the checker's CSV field boundaries.
-        foreach ($part in $fields[0],$fields[1]) {
-            if ($part.Trim() -cnotmatch '\A(?:[^"]+|"[^"]+")\z') { throw "Ambiguous CSV in $k." }
+        # Campaign Manager splits on commas and retains quotes in names.
+        # The checker removes them, so a list save could lose a DNC step.
+        if ($fields[0] -match '[''"]') {
+            throw "Ambiguous CSV in $k. Normalize quoted service names in both Campaign Manager and the checker before retrying."
         }
-        $n = $fields[0].Trim().Trim('"').Trim()
+        if ($fields[1].Trim() -cnotmatch '\A(?:[^"]+|"[^"]+")\z') { throw "Ambiguous CSV in $k." }
+        $n = $fields[0].Trim()
         $endpoint = $fields[1].Trim().Trim('"').Trim()
         if (!$n -or $names -contains $n -or $endpoint -notmatch '^https?://' -or
             ![Uri]::IsWellFormedUriString($endpoint,[UriKind]::Absolute)) { throw "Invalid or duplicate service at $k." }
@@ -532,18 +623,21 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     if (!$check.DefaultPipeline -or $check.DefaultPipeline.Length -ge 1024) { throw 'Unsafe default pipeline.' }
     $defaultSteps = @(Read-PredialSteps $check.DefaultPipeline)
     $values = @{}
-    if (!$registered) {
+    $register = !$registered
+    if ($register) {
         if ($svc.Count -ge 100) { throw 'No free ServiceN entry.' }
         $registered = 'OutboundANI'
-        # Making a previously unresolved enabled step available could start sending numbers.
-        foreach ($step in $defaultSteps) {
-            if ($step.name -eq $registered -and $step.enabled) {
-                throw 'Default pipeline would activate OB ANI. Review before registration.'
-            }
-        }
         $values["PredialCheck|Service$($svc.Count+1)"] = "$registered,$aniPath/predialcheck"
     }
-    $register = $values.Count -gt 0
+    $activate = $register -or [string]::IsNullOrWhiteSpace($existingUrl) -or
+        [string]::IsNullOrWhiteSpace(([string]$inf.OutboundANI.ApiKey).Trim([char[]]'''"'))
+    if ($activate) {
+        foreach ($step in $defaultSteps) {
+            if ($step.name -eq $registered -and $step.enabled) {
+                throw 'Default pipeline would activate OB ANI. Reconcile the checker policy first.'
+            }
+        }
+    }
     # Migrated sites can omit Essential. Preserve their current screening policy.
     # Match registry keys exactly. PowerShell string comparisons can ignore embedded nulls.
     $dncs = @($defaultSteps | Where-Object { $_.name -cmatch '\A(?:DncAPI|DoNotCall)\z' -and $_.enabled })
@@ -562,7 +656,7 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     }
     $plan = [pscustomobject]@{
         Database=$database
-        Values=$values; Register=$register; Name=$registered; Ani=$ani; Dnc=$dnc
+        Values=$values; Register=$register; Activate=$activate; Name=$registered; Ani=$ani; Dnc=$dnc
         # The ping cannot identify cached provider settings. A new registration
         # must start a fresh ANI instance even when the INF already matches.
         RestartAni=($ani -or $register)
@@ -705,15 +799,18 @@ function Restart-AniComponent($Service,[string[]]$CheckerNames,$Path,$Accounts,[
         Restart-ManagedApi $Service $previousId
     }
     # Require a fresh listener from the verified installation before pinging.
-    for ($attempt=1; $attempt -le 12; $attempt++) {
+    # The checker preloads lists and probes registered endpoints before it
+    # binds. Allow about six minutes for these steps, also during recovery.
+    $limit = if ($Service -eq $checkService) { 121 } else { 12 }
+    for ($attempt=1; $attempt -le $limit; $attempt++) {
         try { $current = Get-AniApiProcess $Service }
         catch {
-            if ($attempt -eq 12) { throw "Cannot verify the new $Service listener after restart." }
+            if ($attempt -eq $limit) { throw "Cannot verify the new $Service listener after restart." }
             Start-Sleep -Seconds 3
             continue
         }
         if ($current.ProcessId -ne $previousId) { break }
-        if ($attempt -eq 12) { throw "$Service listener process did not change after restart. Check the Control Program launcher." }
+        if ($attempt -ge 12) { throw "$Service listener process did not change after restart. Check the Control Program launcher." }
         Start-Sleep -Seconds 3
     }
     if ($current.Sid -ne $Accounts[$Service]) { throw "The $Service account changed during restart. Verify its configuration." }
@@ -787,6 +884,12 @@ function Restore-AniConfiguration($Path,[byte[]]$Before,[byte[]]$After,$Touched,
             $report += 'Cannot confirm the original PredialCheckApi registrations. Check /plugins/names for a temporary ANI registration.'
         }
     }
+    if ($Plan.Ani -and $Touched -notcontains $aniService) {
+        # A lazy first request can observe the brief write even before the
+        # restart guard passes. Do not restart on an unverified installation.
+        $manual += $aniService
+        $report += 'Check whether OutboundANIAPI cached the temporary provider settings.'
+    }
     if ($manual.Count) {
         $report += "Reconcile the INF before manual recovery of $($manual -join ', '). Verify DNC screening before retrying."
     }
@@ -807,6 +910,28 @@ function Open-AniRestartGuard($Path,[byte[]]$Expected,$Action) {
     }
 }
 
+function Reset-AniCheckerCache($Path,$Plan,[byte[]]$Before,$Accounts) {
+    # An already registered checker may still hold an enabled list after its
+    # SQL step was disabled. Clear it while the provider is still unconfigured.
+    $guard = Open-AniRestartGuard $Path $Before 'checker cache refresh'
+    try {
+        try {
+            Restart-AniComponent $checkService $Plan.ExistingNames $Path $Accounts
+        } catch {
+            $failure = $_.Exception.Message
+            try { Restart-AniComponent $checkService $Plan.ExistingNames $Path $Accounts -Recovery }
+            catch { throw "Checker refresh and recovery failed before the provider write. Manually verify PredialCheckApi and DNC. $failure $($_.Exception.Message)" }
+            throw "Checker refresh failed before the provider write. Checker restarted on the original INF. Verify DNC. $failure"
+        }
+        $started = Confirm-CheckerBaseline $Path
+        Confirm-AniRegistration $Plan
+        foreach ($alias in $Plan.ExistingNames) {
+            if ($alias -in 'DncAPI','DoNotCall') { Confirm-DncAvailability $alias }
+        }
+        return $started
+    } finally { $guard.Dispose() }
+}
+
 function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
     $touched = @()
     $written = $false
@@ -815,7 +940,15 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         $accounts = Get-AniInfOwners $Path
         if ($plan.Values.Count) {
             $after = Get-AniUpdate $plan $Path $before
-            if ($plan.Register) { $checkerStarted = Confirm-CheckerBaseline $Path }
+            if ($plan.Activate) {
+                $checkerStarted = Confirm-CheckerBaseline $Path
+                if (!$plan.Register) {
+                    Confirm-AniRegistration $plan
+                    if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before cache refresh.' }
+                    $checkerStarted = Reset-AniCheckerCache $Path $plan $before $accounts
+                }
+                if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before configuration.' }
+            }
             Save-AniBackup $Path $before
             Write-InfFileSafely -Path $Path -Bytes $after -ExpectedBytes $before
             $written = $true
@@ -826,6 +959,10 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         try {
             foreach ($service in $aniService,$checkService) {
                 $null = Confirm-AniInfIdentity $Path $service $accounts[$service]
+            }
+            if ($plan.Activate) {
+                $null = Confirm-AniInfIdentity $Path $checkService $accounts[$checkService] -Before $checkerStarted
+                if ((Get-CheckerStartTime) -ne $checkerStarted) { throw 'Checker process changed before provider startup.' }
             }
             if ($plan.RestartAni) {
                 $touched += $aniService
@@ -838,6 +975,7 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
             # Provider startup can take time. Recheck the live set, stored pipelines
             # and the exact INF bytes before making the checker reload anything.
             Confirm-AniRegistration $plan
+            $null = Confirm-AniInfIdentity $Path $checkService $accounts[$checkService] -Before $checkerStarted
             if ((Get-CheckerStartTime) -ne $checkerStarted) {
                 throw 'Checker process changed during configuration. Verify its active DNC policy before retrying.'
             }
@@ -862,6 +1000,6 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         }
         throw "OB ANI configuration failed. $reason"
     }
-    Write-Host "Local OB ANI and checker healthy. API settings changed: $($plan.Ani). OB ANI restarted: $($plan.RestartAni). Registration added: $($plan.Register)."
+    Write-Host "Local OB ANI and checker healthy. API settings changed: $($plan.Ani). OB ANI restarted: $($plan.RestartAni). Checker restarted: $($plan.Activate). Registration added: $($plan.Register)."
     Write-Host 'No provider lookup performed. Verify credentials and list activation separately.'
 }
