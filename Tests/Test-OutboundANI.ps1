@@ -67,7 +67,7 @@ TenantName=Sample
 [Predictive]
 OrchestratorUrl=http://localhost:8120/predial/decide
 [PredialCheck]
-Service1=DoNotCall,http://localhost:8108/check
+Service1=DoNotCall,http://localhost:8108/noetica/api/DNC/predialcheck
 DefaultPipeline=[{"name":"DoNotCall","enabled":true,"essential":true}]
 [Other]
 Untouched=ABC
@@ -76,6 +76,22 @@ $latin = [Text.Encoding]::GetEncoding(28591)
 $fixture += [char]233
 function Get-TestPlan($Text) { New-AniPlan $vars ($latin.GetBytes($Text)) }
 function Test-LegacyDncRows { return $script:legacyRows }
+$script:lists = [Data.DataTable]::new()
+[void]$script:lists.Columns.Add('Additional',[string])
+function New-AniSqlConnection {
+    if ($script:sqlUnavailable) { throw 'Fake SQL error' }
+    $db = [pscustomobject]@{CommandText='';CommandTimeout=0}
+    $db | Add-Member ScriptMethod Open {}
+    $db | Add-Member ScriptMethod Dispose {}
+    $db | Add-Member ScriptMethod CreateCommand { return $this }
+    $db | Add-Member ScriptMethod ExecuteReader {
+        if ($this.CommandText -cne 'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL') {
+            throw 'Unexpected SQL'
+        }
+        return ,$script:lists.CreateDataReader()
+    }
+    return $db
+}
 $xmlFile = Join-Path $dir 'Properties\UseGlobalDNC.xml'
 [void][IO.Directory]::CreateDirectory((Split-Path $xmlFile))
 Assert-Rejected { Confirm-PredialMigration $path } 'Cannot verify'
@@ -91,6 +107,28 @@ Assert-Rejected { Confirm-PredialMigration $path } 'both present'
 $script:legacyRows = $true
 Assert-Rejected { Confirm-PredialMigration $path } 'Legacy UseGlobalDNC'
 $script:legacyRows = $false
+$dncUrl = 'http://localhost:8108/noetica/api/DNC/predialcheck'
+foreach ($wrongUrl in 'http://localhost:8110/noetica/api/CLIRotation/predialcheck',"$dncUrl/other",'http://elsewhere.invalid:8108/noetica/api/DNC/predialcheck') {
+    Assert-Rejected { Get-TestPlan $fixture.Replace($dncUrl,$wrongUrl) } 'Unexpected DNC endpoint'
+}
+Assert-Rejected { Get-TestPlan $fixture.Replace('Service1=DoNotCall,','Service1="DoNotCall,') } 'Ambiguous CSV'
+Assert-True ((Get-TestPlan $fixture.Replace($dncUrl,('"'+$dncUrl+'","Phone Home"'))).Register) 'quoted DNC URL with extra parameter'
+$hidden = '<CampaignAdditional><Attribute PredialPipeline="[{&quot;Name&quot;:&quot;Outbound\u0041NI&quot;,&quot;Enabled&quot;:true}]" /></CampaignAdditional>'
+foreach ($row in '<CampaignAdditional/>','<Additional><Attribute PredialPipeline="[]" /></Additional>',$hidden.Replace('true','false'),$hidden.Replace('Outbound','Other')) {
+    [void]$script:lists.Rows.Add($row)
+}
+Assert-True ((Get-TestPlan $fixture).Register) 'no enabled OB ANI reference'
+[void]$script:lists.Rows.Add($hidden)
+Assert-Rejected { Get-TestPlan $fixture } 'activate a stored OB ANI'
+$script:lists.Clear()
+foreach ($badRow in '<broken','<Additional><Attribute PredialPipeline="bad" /></Additional>') {
+    [void]$script:lists.Rows.Add($badRow)
+    Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored list'
+    $script:lists.Clear()
+}
+$script:sqlUnavailable = $true
+Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored list'
+$script:sqlUnavailable = $false
 $v5 = $fixture.Replace('DoNotCall','DncAPI').Replace(',"essential":true',',"extraParameter":""')
 $legacyPlan = Get-TestPlan $v5
 Assert-True ($legacyPlan.Dnc -ceq 'DncAPI' -and !$legacyPlan.Values.ContainsKey("Predictive|OrchestratorUrl") -and !$legacyPlan.Values.ContainsKey('PredialCheck|DefaultPipeline')) 'v5 pipeline retained'
@@ -238,11 +276,13 @@ Assert-True ($written.Contains('Service2=OutboundANI,') -and $written.Contains('
 Assert-True ($written.Contains('Untouched=ABC'+[char]233) -and $written.Contains('DefaultPipeline=[{"name":"DoNotCall","enabled":true,"essential":true}]')) 'encoding and pipeline'
 Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI,PredialCheckApi') 'service order'
 $script:restarts=@()
+[void]$script:lists.Rows.Add($hidden)
 Invoke-TestConfiguration
 Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $written) 'idempotence'
 $vars['OutboundANI.ApiKey']='rotated'
 Invoke-TestConfiguration
 Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI') 'key rotation'
+$script:lists.Clear()
 $prior = [IO.File]::ReadAllText($path,$latin)
 $vars['OutboundANI.ApiKey']='bad'
 $script:healthy=$false

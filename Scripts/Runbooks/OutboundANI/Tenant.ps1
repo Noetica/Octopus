@@ -45,13 +45,17 @@ function Get-Settings([byte[]]$Bytes) {
     return $result
 }
 
+function New-AniSqlConnection {
+    $reg = 'HKLM:\SOFTWARE\Noetica\Synthesys.NET\v2.2.0.0\Server\Database'
+    $cs = (Get-ItemProperty -LiteralPath $reg -Name ConnectionString -ErrorAction Stop).ConnectionString
+    return [Data.SqlClient.SqlConnection]::new($cs)
+}
+
 function Test-LegacyDncRows {
     # Same outbound campaign and list population as DeployPredialCheck. No record data leaves SQL.
     $connection = $null
     try {
-        $reg = 'HKLM:\SOFTWARE\Noetica\Synthesys.NET\v2.2.0.0\Server\Database'
-        $cs = (Get-ItemProperty -LiteralPath $reg -Name ConnectionString -ErrorAction Stop).ConnectionString
-        $connection = [Data.SqlClient.SqlConnection]::new($cs)
+        $connection = New-AniSqlConnection
         $connection.Open()
         $query = $connection.CreateCommand()
         $query.CommandTimeout = 30
@@ -106,16 +110,18 @@ function Get-AniProviderKey($Vars) {
     return $value
 }
 
-function Read-PredialDefault([string]$Raw) {
+function Read-PredialSteps([string]$Raw) {
     # The checker falls back to an empty pipeline on any System.Text.Json error.
     # Windows PowerShell lacks that library. Parse only the flat PredialPipelineStep
     # schema, retaining every field instead of letting ConvertFrom-Json hide duplicates.
-    if (!$Raw -or $Raw.Length -ge 1024 -or $Raw[0] -ne '[') { throw 'Unsafe default pipeline.' }
+    if ($Raw -cmatch '\A\[[ \t\r\n]*\]\z') { return }
+    if (!$Raw -or $Raw[0] -ne '[') { throw 'Unsafe predial pipeline.' }
     $invalid = 'Invalid predial default step. Use strict JSON, unique fields, JSON booleans for enabled and essential, a string name and an optional string extraParameter.'
     $quoted = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
-    $field = "(?<key>$quoted)[ \t]*:[ \t]*(?<value>$quoted|true|false|null)"
+    $ws = '[ \t\r\n]*'
+    $field = "(?<key>$quoted)${ws}:$ws(?<value>$quoted|true|false|null)"
     # \G requires the next object to start exactly where the previous match ended.
-    $object = [regex]::new("\G[ \t]*\{[ \t]*$field(?:[ \t]*,[ \t]*$field)*[ \t]*\}[ \t]*(,|(?<end>\]\z))")
+    $object = [regex]::new("\G$ws\{$ws$field(?:$ws,$ws$field)*$ws\}$ws(,|(?<end>\]\z))")
     $utf8 = [Text.UTF8Encoding]::new($false,$true)
     $offset = 1
     do {
@@ -149,6 +155,47 @@ function Read-PredialDefault([string]$Raw) {
     } until ($match.Groups['end'].Success)
 }
 
+function Test-StoredAniStep([string]$Additional, [string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Additional)) { return $false }
+    # Match the checker's AdditionalProperties XML, including entity-encoded JSON.
+    $xml = [xml]::new()
+    $xml.XmlResolver = $null
+    $xml.LoadXml($Additional)
+    foreach ($attribute in $xml.SelectNodes('//Attribute/@PredialPipeline')) {
+        $raw = $attribute.Value.Trim([char[]]" `t`r`n")
+        if (!$raw) { continue }
+        foreach ($step in (Read-PredialSteps $raw)) {
+            if ($step.enabled -and $step.name -eq $Name) { return $true }
+        }
+    }
+    return $false
+}
+
+function Confirm-AniListRegistration([string]$Name) {
+    # Campaign Manager can omit unregistered services. Check every stored list,
+    # just as the checker does when it reloads after a registration.
+    $connection = $reader = $query = $null
+    try {
+        $connection = New-AniSqlConnection
+        $connection.Open()
+        $query = $connection.CreateCommand()
+        $query.CommandTimeout = 30
+        $query.CommandText = 'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL'
+        $reader = $query.ExecuteReader()
+        $enabled = $false
+        while ($reader.Read()) {
+            if (Test-StoredAniStep ($reader.GetString(0)) $Name) { $enabled = $true; break }
+        }
+    } catch {
+        throw 'Cannot verify stored list pipelines. Review SQL access and the XML and JSON in Phoenix_OBCampaigns.Additional.'
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $query) { $query.Dispose() }
+        if ($null -ne $connection) { $connection.Dispose() }
+    }
+    if ($enabled) { throw 'Registration would activate a stored OB ANI list step. Review stored list pipelines first.' }
+}
+
 function New-AniPlan($Vars, [byte[]]$Bytes) {
     $name = $Vars['Octopus.Deployment.Tenant.Name']
     $url = $Vars['OutboundANI.ServiceURL']
@@ -174,10 +221,18 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         $index = [int]$Matches[1]
         $fields = $check[$k].Split(',')
         if ($fields.Count -lt 2) { throw "Malformed $k." }
-        $n = $fields[0].Trim().Trim('"')
-        $endpoint = $fields[1].Trim().Trim('"')
+        # An unmatched quote would change the checker's CSV field boundaries.
+        foreach ($part in $fields[0],$fields[1]) {
+            if ($part.Trim() -cnotmatch '\A(?:[^"]+|"[^"]+")\z') { throw "Ambiguous CSV in $k." }
+        }
+        $n = $fields[0].Trim().Trim('"').Trim()
+        $endpoint = $fields[1].Trim().Trim('"').Trim()
         if (!$n -or $names -contains $n -or $endpoint -notmatch '^https?://' -or
             ![Uri]::IsWellFormedUriString($endpoint,[UriKind]::Absolute)) { throw "Invalid or duplicate service at $k." }
+        if ($n -in 'DncAPI','DoNotCall' -and
+            ![string]::Equals($endpoint,'http://localhost:8108/noetica/api/DNC/predialcheck',[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Unexpected DNC endpoint. Verify the local DNC predial route against DeployPredialCheck.'
+        }
         if ($endpoint.TrimEnd('/') -eq "$aniPath/predialcheck") {
             if ($registered -or $n -match '^timezone') { throw 'Ambiguous OB ANI registration.' }
             $registered = $n
@@ -190,7 +245,8 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
     for ($i = 1; $i -le $svc.Count; $i++) {
         if (!$svc.ContainsKey($i)) { throw "Gap at Service$i. Resolve before deploying." }
     }
-    $defaultSteps = @(Read-PredialDefault $check.DefaultPipeline)
+    if (!$check.DefaultPipeline -or $check.DefaultPipeline.Length -ge 1024) { throw 'Unsafe default pipeline.' }
+    $defaultSteps = @(Read-PredialSteps $check.DefaultPipeline)
     $values = @{}
     if (!$registered) {
         if ($svc.Count -ge 100) { throw 'No free ServiceN entry.' }
@@ -211,6 +267,7 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         throw 'Expected one registered, enabled DNC step in the default. Review DeployPredialCheck.'
     }
     $dnc = $dncs[0].name
+    if ($register) { Confirm-AniListRegistration $registered }
     $ani = $false
     $defaults = @{ServiceURL=$url; ApiKey=$key; RealTime='false'; E164='true'; TransientErrorCodes='408,429,500,502,503,504'}
     foreach ($k in $defaults.Keys) {
