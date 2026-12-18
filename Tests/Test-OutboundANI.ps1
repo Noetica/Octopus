@@ -75,7 +75,6 @@ Untouched=ABC
 $latin = [Text.Encoding]::GetEncoding(28591)
 $fixture += [char]233
 function Get-TestPlan($Text) { New-AniPlan $vars ($latin.GetBytes($Text)) }
-function Test-LegacyDncRows { return $script:legacyRows }
 $script:lists = [Data.DataTable]::new()
 [void]$script:lists.Columns.Add('Additional',[string])
 $script:campaigns = $script:lists.Clone()
@@ -93,6 +92,7 @@ function New-AniSqlConnection {
     $db | Add-Member ScriptMethod ExecuteReader {
         switch -CaseSensitive ($this.CommandText) {
             'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL' { return ,$script:lists.CreateDataReader() }
+            'SELECT ob.Additional FROM Phoenix_OBCampaigns ob JOIN Phoenix_Campaign c ON c.Campaign_ID=ob.Campaign_ID WHERE c.Type=0 AND ob.Additional IS NOT NULL' { return ,$script:lists.CreateDataReader() }
             'SELECT Additional FROM Phoenix_Campaign WHERE Type=0 AND Additional IS NOT NULL' { return ,$script:campaigns.CreateDataReader() }
             default { throw 'Unexpected SQL' }
         }
@@ -111,9 +111,25 @@ Assert-Rejected { Confirm-PredialMigration $path } 'no recognised Classes'
 [IO.File]::WriteAllText($xmlFile,'<Classes><Class>Campaign</Class><Class>OutboundList</Class></Classes>')
 Assert-Rejected { Confirm-PredialMigration $path } 'both present'
 [IO.File]::WriteAllText($xmlFile,'<Classes/>')
-$script:legacyRows = $true
-Assert-Rejected { Confirm-PredialMigration $path } 'Legacy UseGlobalDNC'
-$script:legacyRows = $false
+# Only the database boundary is faked. Exercise the actual XML lookup in
+# both queries, including a match after unrelated records.
+foreach ($table in $script:campaigns,$script:lists) {
+    [void]$table.Rows.Add('  ')
+    [void]$table.Rows.Add('<Additional><Attribute Note="UseGlobalDNC=True" OtherUseGlobalDNC="False"/></Additional>')
+    Assert-True (!(Test-LegacyDncRows)) 'text and unrelated attribute names are not legacy settings'
+    foreach ($attribute in 'UseGlobalDNC="True"', "UseGlobalDNC = 'False'", "UseGlobalDNC`t`r`n = `t`"True`"") {
+        $row = $table.Rows.Add("<Additional><Attribute Other='x' $attribute/></Additional>")
+        Assert-Rejected { Confirm-PredialMigration $path } 'Legacy UseGlobalDNC'
+        $table.Rows.Remove($row)
+    }
+    [void]$table.Rows.Add('<Additional><Attribute')
+    Assert-Rejected { Confirm-PredialMigration $path } 'Unable to verify the DNC migration'
+    $table.Clear()
+}
+$script:sqlUnavailable = $true
+Assert-Rejected { Confirm-PredialMigration $path } 'Unable to verify the DNC migration'
+$script:sqlUnavailable = $false
+Confirm-PredialMigration $path
 $dncUrl = 'http://localhost:8108/noetica/api/DNC/predialcheck'
 foreach ($wrongUrl in 'http://localhost:8110/noetica/api/CLIRotation/predialcheck',"$dncUrl/other",'http://elsewhere.invalid:8108/noetica/api/DNC/predialcheck') {
     Assert-Rejected { Get-TestPlan $fixture.Replace($dncUrl,$wrongUrl) } 'Unexpected DNC endpoint'

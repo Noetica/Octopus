@@ -52,25 +52,39 @@ function New-AniSqlConnection {
 }
 
 function Test-LegacyDncRows {
-    # Same outbound campaign and list population as DeployPredialCheck. No record data leaves SQL.
-    $connection = $null
+    # Match the dialler's XML attribute lookup, regardless of whitespace or
+    # quoting. Keep the same outbound population as DeployPredialCheck.
+    $connection = $query = $reader = $null
     try {
         $connection = New-AniSqlConnection
         $connection.Open()
         $query = $connection.CreateCommand()
         $query.CommandTimeout = 30
-        $query.CommandText = @'
-SELECT CASE WHEN EXISTS (
-    SELECT 1 FROM Phoenix_Campaign
-    WHERE Type=0 AND CONVERT(nvarchar(max),Additional) LIKE N'%UseGlobalDNC=%'
-) OR EXISTS (
-    SELECT 1 FROM Phoenix_OBCampaigns ob JOIN Phoenix_Campaign c ON c.Campaign_ID=ob.Campaign_ID
-    WHERE c.Type=0 AND CONVERT(nvarchar(max),ob.Additional) LIKE N'%UseGlobalDNC=%'
-) THEN 1 ELSE 0 END
-'@
-        return ([int]$query.ExecuteScalar() -eq 1)
-    } catch { throw 'Unable to verify the DNC migration in SQL. Check local database access.' }
-    finally { if ($connection) { $connection.Dispose() } }
+        foreach ($sql in @(
+            'SELECT Additional FROM Phoenix_Campaign WHERE Type=0 AND Additional IS NOT NULL'
+            'SELECT ob.Additional FROM Phoenix_OBCampaigns ob JOIN Phoenix_Campaign c ON c.Campaign_ID=ob.Campaign_ID WHERE c.Type=0 AND ob.Additional IS NOT NULL'
+        )) {
+            $query.CommandText = $sql
+            $reader = $query.ExecuteReader()
+            while ($reader.Read()) {
+                $additional = $reader.GetString(0)
+                if ([string]::IsNullOrWhiteSpace($additional)) { continue }
+                $xml = [xml]::new()
+                $xml.XmlResolver = $null
+                $xml.LoadXml($additional)
+                if ($null -ne $xml.SelectSingleNode('//@UseGlobalDNC')) { return $true }
+            }
+            $reader.Dispose()
+            $reader = $null
+        }
+        return $false
+    } catch {
+        throw 'Unable to verify the DNC migration. Check SQL access and outbound campaign and list Additional XML.'
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $query) { $query.Dispose() }
+        if ($null -ne $connection) { $connection.Dispose() }
+    }
 }
 
 function Confirm-PredialMigration($Path) {
