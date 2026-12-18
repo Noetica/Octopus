@@ -59,6 +59,8 @@ The repository mainly covers:
 
 ### Runbooks / Operations
 
+- [DeployOutboundANI](Scripts/Runbooks/OutboundANI/README.md) configures an existing Talkdesk tenant, checks compatible releases and DNC health, and restarts only the affected APIs. See the operator guide for prerequisites, testing and recovery.
+
 - `Scripts/Runbooks/WriteRegistryEntries/WriteRegistryEntries.ps1`  
   Imports `.reg` files safely (with `-WhatIf` support), shows affected keys/values, and restarts VoicePlatform service around the operation.
 
