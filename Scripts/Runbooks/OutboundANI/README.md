@@ -1,0 +1,71 @@
+# Configure Outbound ANI for a Talkdesk tenant
+
+[DeployOutboundANI](https://noetica.octopus.app/app#/Spaces-1/projects/ians-test-deploy-new-tenant-project/operations/runbooks/Runbooks-861/process) belongs to **Deploy All Projects** in the Default space. It configures existing software. It never deploys packages, edits list settings, switches the dialler to predial routing or restarts the dialler.
+
+## Run it
+
+1. Verify that OutboundIQ has registered the intended list IDs. Check which lists already have an enabled OB ANI step. Making a service available or replacing its key can immediately affect those lists. Choose a quiet window because restarting the checker can interrupt dialling.
+2. Select **Production** and **one tenant per run**. Confirm the single expected Windows target in the preview. Use a separate run for each key, including on demo tenants. Octopus may display tenants outside the eligible group. The first action checks the tenant before dispatching target actions.
+3. Enter the selected tenant's raw OutboundIQ key in the required masked prompt. Omit quotes, labels and the Bearer prefix. Leave any unrelated optional project prompts unchanged. Never include a key in logs, tickets, code or variable dumps. The service reads the key from the local INF, so restrict file access.
+4. Check the **Preflight** result and the **Configure** summary. Only changed provider settings restart OutboundANIAPI. A new registration restarts PredialCheckApi after OB ANI passes its ping. An unchanged configuration still gets health checks. DNC and OB ANI must both be available.
+5. Follow [the provider and list tests in ENG-1184](https://github.com/Noetica/nub_devops/blob/main/Runbooks/outbound-ani-setup-and-test.md#5-test). Local checks do not authenticate the key or send customer data. Use an authorised number and a registered list. In Campaign Manager, enable the service on the intended list under **Predial Checks**, keep Essential off for OB ANI, preserve required DNC checks and verify the order against other caller ID steps. Allow up to ten minutes for cache refresh. Verify the effective list pipeline, no failed essential steps, the assigned replacement CLI and the caller ID received on a controlled test call.
+
+## If preflight stops
+
+| Check | Next action |
+|---|---|
+| Tenant or machine | Check the tenant's partner, operation tag, single dedicated aio target and Production association. Do not override a mismatch by changing the partner or tag just to pass the check. |
+| Missing or incompatible binary | Verify the relevant project in Octopus. Use the normal deployment process separately for an approved release. A newer file also stops the run until reviewed. |
+| Legacy XML or SQL attributes | Review [DeployPredialCheck](https://noetica.octopus.app/app#/Spaces-1/projects/ians-test-deploy-new-tenant-project/operations/runbooks/Runbooks-541/process) and its backups. It migrates campaign and list DNC data. Check both the XML classes and SQL state before considering a migration. Investigate a partial migration separately. |
+| Routing or DNC | Verify service numbering starts at Service1 with no gaps, the enabled DncAPI or DoNotCall default step, and the local orchestrator URL. After migration, check DNC, restart the checker if its configuration changed and verify the registered name and availability at /plugins/names and /health/services on localhost port 8120. If OrchestratorUrl changed, verify DNC coverage before restarting the dialler in a quiet window. |
+| Provider or INF | Confirm outbound TCP 443 to api.outboundiq.cloud, the standard Synthesys paths on C drive, permissions and the correct tenant key. Check the service logs without sharing secrets or customer numbers. |
+
+## Recovery
+
+Both target actions check the same prerequisites. The writer plans edits in memory, compares original bytes before replacing the INF and preserves unrelated bytes. The runbook creates a restricted DPAPI backup next to the INF before any configuration write. Keep backups according to the tenant retention policy. Only the same Windows identity on that VM can normally decrypt them.
+
+If a post-write check fails, the runbook attempts to restore the original bytes only if the INF still matches its own write. It attempts to restart services it touched. Inspect service status, DNC availability and the INF after any failure or cancellation. If a competing edit prevented rollback, reconcile the backup with the current file privately before restoring any setting. Do not attach the INF or decrypted bytes to a task. A new run with unchanged settings will not force restarts.
+
+## Release review
+
+The two API DLLs both advertise file version 1.0.0.0. [Packages.json](Packages.json) maps reviewed releases to SHA-256 hashes of the individual deployed binaries from the Octopus built-in feed. The API version variables further restrict the catalogue. Every combination enabled together must be compatible.
+
+| Project | Main file | Initial catalogue |
+|---|---|---|
+| nub_api_predial_check | PredialCheckApi.dll | 2611.1376.01 |
+| nub_api_outboundani | OutboundANIAPI.dll | 2611.13109.01 |
+| nub_svc_predictivedialler | PredictiveDialler.exe | 2611.26204.01 and 2612.07212.01 |
+
+To support another release, check its compatibility with the active set, including the predial request format, ping payload and DNC health endpoints. Extract the main file from the trusted package and run `Get-FileHash -Algorithm SHA256` on that file. Add the version and digest in a reviewed PR, test both acceptance and rejection, rebuild the draft and update the API version variable if applicable. Do not infer compatibility from a version comparison.
+
+## Maintain the classic Octopus draft
+
+From the repository root, run the following on Windows with PowerShell 5.1 and 7.
+
+~~~powershell
+.\Tests\Test-OutboundANI.ps1
+.\Tests\Write-OctopusVariablesToInf.Tests.ps1
+.\Tests\Write-InfFileSafely.Tests.ps1
+.\Scripts\Runbooks\OutboundANI\Build.ps1 -OutputDirectory "$env:TEMP\OutboundANI"
+~~~
+
+Build.ps1 embeds the reviewed catalogue, tenant checks, INF writer, Control Program helper and logger. Rebuild if any input changes. The generated scripts contain no credentials. In the tenanted **Production** draft, use the three generated inline PowerShell scripts in order. Make all actions required and conditional on prior success. Disallow zero targets and skipping unavailable machines.
+
+| Action | Placement |
+|---|---|
+| Check Talkdesk tenant | Worker, once per tenant, before any target step |
+| Preflight | aio target |
+| Configure | Same aio target |
+
+Each action checks Default space, Deploy All Projects, Production, a selected tenant with `Tenant.Partner=talkdesk`, exactly one of Operation/Production, Operation/Test or Operation/Sandbox, and one machine. Both target steps verify the target ID. Rely on managed Octopus tenant and machine associations. No per-machine release or URL scope is required.
+
+Scope the following variables only to this runbook and Production. Retain the existing Tenant and App hosting library sets. Never enable variable tracing or store a shared provider key.
+
+| Variable | Setting |
+|---|---|
+| OutboundANI.ApiKey | Required sensitive prompt, no default |
+| OutboundANI.ServiceURL | https://api.outboundiq.cloud/assignment/batch |
+| OutboundANI.CheckerRelease | Comma-separated reviewed PredialCheckApi versions |
+| OutboundANI.AniRelease | Comma-separated reviewed OutboundANIAPI versions |
+
+Preview an eligible tenant and check the rendered target and prompt. Verify rejection with offline tests. Review the scripts, variable scopes and package catalogue against the approved commit before publishing a snapshot. Git merges do not update or publish the classic Octopus process.

@@ -1,0 +1,254 @@
+#Requires -Version 5.1
+# Offline checks. All service, network and Octopus boundaries are replaced with local fakes.
+$ErrorActionPreference = 'Stop'
+$folder = "$PSScriptRoot\..\Scripts\Runbooks\OutboundANI"
+$dir = Join-Path $env:TEMP ("OBANI-tests-" + [guid]::NewGuid())
+& "$folder\Build.ps1" -OutputDirectory $dir
+$script:passed = 0
+function Assert-True($Condition,$Label) {
+    if (!$Condition) { throw "FAILED $Label" }
+    $script:passed++
+}
+function Assert-Rejected([scriptblock]$Run,$Pattern) {
+    try { & $Run | Out-Null } catch {
+        if ($_.Exception.Message -notmatch $Pattern) { throw }
+        $script:passed++
+        return
+    }
+    throw "Expected rejection matching $Pattern"
+}
+$OctopusParameters = @{
+    'Noetica.Inf'='C:\Synthesys\Etc\synthesys.inf'; 'Noetica.AppRoot'='C:\Synthesys\NoeticaAPIs'
+    'OutboundANI.ServiceURL'='https://api.outboundiq.cloud/assignment/batch'
+    'OutboundANI.ApiKey'='TestSecretOnly'; 'Octopus.Deployment.Tenant.Name'='Sample'
+    'Octopus.Deployment.Tenant.Id'='Tenants-11'; 'Octopus.Space.Id'='Spaces-1'
+    'Octopus.Environment.Id'='Environments-3'; 'Octopus.Deployment.Machines'='Machines-7'
+    'Octopus.Machine.Id'='Machines-7'; 'Octopus.Project.Id'='Projects-402'
+    'Tenant.Partner'='talkdesk'; 'Tenant.Tenant'='sample'; 'Octopus.Deployment.Tenant.Tags'='Region/US,Operation/Production'
+    'OutboundANI.CheckerRelease'='2611.1376.01'; 'OutboundANI.AniRelease'='2611.13109.01'
+}
+$vars=$OctopusParameters
+$path=Join-Path $dir 'synthesys.inf'
+$source=Get-Content "$dir\Configure.ps1" -Raw -Encoding UTF8
+. ([scriptblock]::Create($source.Substring(0,$source.LastIndexOf('Invoke-AniTarget Configure'))))
+function Test-Worker {
+    param($OctopusParameters)
+    & "$dir\Check Talkdesk tenant.ps1"
+}
+foreach ($tag in 'Production','Test','Sandbox') {
+    $allowed=$vars.Clone()
+    $allowed['Octopus.Deployment.Tenant.Tags']="Region/UK,Operation/$tag"
+    Test-Worker $allowed
+}
+foreach ($bad in 'Tenant.Partner','Octopus.Project.Id','Octopus.Space.Id','Octopus.Environment.Id','Octopus.Deployment.Tenant.Id','Octopus.Deployment.Tenant.Name','Octopus.Deployment.Tenant.Tags','Octopus.Deployment.Machines') {
+    $wrong=$vars.Clone()
+    $wrong.Remove($bad)
+    Assert-Rejected { Test-Worker $wrong } 'Use Deploy|Select a Talkdesk|Expected one tenant'
+}
+$wrong=$vars.Clone()
+$wrong['Tenant.Partner']='other'
+Assert-Rejected { Test-Worker $wrong } 'Talkdesk'
+$wrong=$vars.Clone()
+$wrong['Octopus.Deployment.Tenant.Tags']='Region/US,Operation/Template'
+Assert-Rejected { Test-Worker $wrong } 'Talkdesk'
+$wrong=$vars.Clone()
+$wrong['Octopus.Machine.Id']='Machines-99'
+Assert-Rejected { Confirm-AniScope $wrong -Target } 'Expected one tenant'
+foreach ($step in 'Preflight','Configure') {
+    $scriptText = Get-Content "$dir\$step.ps1" -Raw -Encoding UTF8
+    Assert-True ($scriptText -notmatch 'Invoke-DeploymentApi|Invoke-AniDeployment|OutboundANI.DeployKey|Restart-ManagedApi \$pdService') 'configuration only'
+    $wrong=$vars.Clone()
+    $wrong['Tenant.Partner']='other'
+    Assert-Rejected { $OctopusParameters=$wrong; & "$dir\$step.ps1" } 'Talkdesk'
+}
+$fixture = @'
+[System]
+TenantName=Sample
+[Predictive]
+OrchestratorUrl=http://localhost:8120/predial/decide
+[PredialCheck]
+Service1=DoNotCall,http://localhost:8108/check
+DefaultPipeline=[{"name":"DoNotCall","enabled":true,"essential":true}]
+[Other]
+Untouched=ABC
+'@
+$latin = [Text.Encoding]::GetEncoding(28591)
+$fixture += [char]233
+function Get-TestPlan($Text) { New-AniPlan $vars ($latin.GetBytes($Text)) }
+function Test-LegacyDncRows { return $script:legacyRows }
+$xmlFile = Join-Path $dir 'Properties\UseGlobalDNC.xml'
+[void][IO.Directory]::CreateDirectory((Split-Path $xmlFile))
+Assert-Rejected { Confirm-PredialMigration $path } 'Cannot verify'
+foreach ($class in 'Campaign','OutboundList') {
+    [IO.File]::WriteAllText($xmlFile,"<Classes><Class>$class</Class></Classes>")
+    Assert-Rejected { Confirm-PredialMigration $path } 'Partial DNC migration'
+}
+[IO.File]::WriteAllText($xmlFile,'<Property/>')
+Assert-Rejected { Confirm-PredialMigration $path } 'no recognised Classes'
+[IO.File]::WriteAllText($xmlFile,'<Classes><Class>Campaign</Class><Class>OutboundList</Class></Classes>')
+Assert-Rejected { Confirm-PredialMigration $path } 'both present'
+[IO.File]::WriteAllText($xmlFile,'<Classes/>')
+$script:legacyRows = $true
+Assert-Rejected { Confirm-PredialMigration $path } 'Legacy UseGlobalDNC'
+$script:legacyRows = $false
+$v5 = $fixture.Replace('DoNotCall','DncAPI').Replace(',"essential":true',',"extraParameter":""')
+$legacyPlan = Get-TestPlan $v5
+Assert-True ($legacyPlan.Dnc -ceq 'DncAPI' -and !$legacyPlan.Values.ContainsKey("Predictive|OrchestratorUrl") -and !$legacyPlan.Values.ContainsKey('PredialCheck|DefaultPipeline')) 'v5 pipeline retained'
+Assert-Rejected { Get-TestPlan $v5.Replace('"enabled":true','"enabled":"true"') } 'JSON booleans'
+Assert-Rejected { Get-TestPlan $fixture.Replace('[PredialCheck]','[OtherCheck]') } 'Missing PredialCheck'
+function Test-TargetedRestart {
+    $mockState = @{ Status='Running'; Requests=@(); Starts=0 }
+    function Start-Sleep {}
+    function Get-ItemProperty { [pscustomobject]@{TOD=1} }
+    function New-ItemProperty($Path,$Name,$Value) {
+        if ($Name -ne 'Request') { throw 'Wrong control request.' }
+        $mockState.Requests += $Value
+        $mockState.Status = 'Stopped'
+    }
+    function Resolve-Targets($targets) {
+        if ($targets.Count -ne 1 -or $targets[0] -ne 'OutboundANIAPI') { throw 'Wrong service target.' }
+        [pscustomobject]@{ Status=$mockState.Status; UUID='FAKE-ANI'; Name='OutboundANIAPI' }
+    }
+    function Start-Target($target) {
+        if ($target.UUID -ne 'FAKE-ANI' -or $target.Status -ne 'Stopped') { throw 'Unexpected start.' }
+        $mockState.Starts++
+    }
+    Restart-ManagedApi 'OutboundANIAPI'
+    Assert-True (($mockState.Requests -join ',') -eq 'Stop:FAKE-ANI' -and $mockState.Starts -eq 1) 'targeted restart'
+    $mockState.Status = 'Starting'
+    Assert-Rejected { Restart-ManagedApi 'OutboundANIAPI' } 'transitioning'
+}
+Test-TargetedRestart
+function Get-ManagedApi($Name) { @{Status='Running'} }
+function Restart-ManagedApi($Name) { $script:restarts += $Name }
+function Test-NetConnection { return $true }
+function Test-Install {
+    param($Inputs,$Phase)
+    # Direct all filesystem access to fixtures or use an isolated mocked file check.
+    function Test-Path($LiteralPath,$PathType) { return $LiteralPath -notlike "*\$missingFile" }
+    function Get-FileHash($LiteralPath,$Algorithm) {
+        $leaf = [IO.Path]::GetFileName($LiteralPath)
+        if ($leaf -eq $badFile) { return @{Hash='invalid'} }
+        return @{Hash=$hashes[$leaf]}
+    }
+    function Confirm-PredialMigration { throw 'Reached migration check' }
+    Invoke-AniTarget $Phase $Inputs $approvedPackages
+}
+$hashes=@{
+    'OutboundANIAPI.dll'='327E886716F5F9CD4362821538CC175C81773F1030AD26074CD8E02BE3098EA8'
+    'PredialCheckApi.dll'='265D05D84EB0B951772738BFC0D2583DC638775E5E8148B66C9F16851C4E8A1A'
+    'PredictiveDialler.exe'='C5AB53EB6DFF7E19863DA12151AF1335B1F5E1DF70E8EA9F2FE66D37B8FFAE05'
+}
+foreach ($phase in 'Preflight','Configure') {
+    $missingFile=$badFile=''
+    Assert-Rejected { Test-Install $vars $phase } 'Reached migration check'
+    foreach($fileName in $hashes.Keys) {
+        $badFile=$fileName
+        Assert-Rejected { Test-Install $vars $phase } 'Version check failed'
+        $badFile=''
+        $missingFile=$fileName
+        Assert-Rejected { Test-Install $vars $phase } 'Missing .*Use the separate'
+        $missingFile=''
+    }
+    $hashes['PredictiveDialler.exe']='C40CC9CFE823B6664058BF00FEFAB299F14682CC3BD4C7AB7A106C86DEDA4F9B'
+    Assert-Rejected { Test-Install $vars $phase } 'Reached migration check'
+    $hashes['PredictiveDialler.exe']='C5AB53EB6DFF7E19863DA12151AF1335B1F5E1DF70E8EA9F2FE66D37B8FFAE05'
+    $wrong=$vars.Clone()
+    $wrong['OutboundANI.AniRelease']='2611.13109.01,9999.9.9'
+    Assert-Rejected { Test-Install $wrong $phase } 'Only reviewed'
+}
+# A second reviewed release can be added in the catalogue and scoped Octopus list together.
+$approvedPackages.OutboundANIAPI | Add-Member -MemberType NoteProperty -Name '2612.0001.01' -Value ('A'*64)
+$hashes['OutboundANIAPI.dll']='A'*64
+Assert-Rejected { Test-Install $vars Configure } 'Version check failed'
+$extra=$vars.Clone()
+$extra['OutboundANI.AniRelease']='2611.13109.01, 2612.0001.01'
+Assert-Rejected { Test-Install $extra Configure } 'Reached migration check'
+function Start-Sleep {}
+function Invoke-RestMethod($Uri) {
+    switch -Regex ($Uri) {
+        '/ping$' { return @{payload=@{version='1';name='OutboundANIAPI'}} }
+        '/names$' { return @('DoNotCall','OutboundANI') }
+        '/health/services$' { return @{services=@(@{name='OutboundANI';available=$script:healthy},@{name='DoNotCall';available=$true})} }
+        default { throw 'Unexpected URL' }
+    }
+}
+function Test-DncResponses {
+    function Invoke-RestMethod { return @{services=$responses} }
+    $responses=@()
+    Assert-Rejected { Confirm-DncAvailability DncAPI } 'registration'
+    foreach ($state in $false,'true',$null) {
+        $responses=@(@{name='DncAPI';available=$state})
+        Assert-Rejected { Confirm-DncAvailability DncAPI } 'unavailable'
+    }
+    $responses=@(@{name='DncAPI';available=$true})
+    Confirm-DncAvailability DncAPI
+    $responses+=$responses
+    Assert-Rejected { Confirm-DncAvailability DncAPI } 'registration'
+}
+Test-DncResponses
+$script:healthy = $true
+$script:restarts = @()
+[IO.File]::WriteAllBytes($path,$latin.GetBytes($fixture))
+$priorBytes=[IO.File]::ReadAllBytes($path)
+$previewPlan=New-AniPlan $vars $priorBytes
+$plannedBytes=Get-AniUpdate $previewPlan $path $priorBytes
+Assert-True ([IO.File]::ReadAllText($path,$latin) -ceq $fixture -and $plannedBytes.Length -gt $priorBytes.Length) 'preflight only plans in memory'
+[IO.File]::AppendAllText($path,'concurrent')
+Assert-Rejected { Get-AniUpdate $previewPlan $path $priorBytes } 'changed during planning'
+Assert-True ([IO.File]::ReadAllText($path,$latin).EndsWith('concurrent')) 'preserve concurrent edit'
+[IO.File]::WriteAllBytes($path,$priorBytes)
+function Invoke-TestConfiguration {
+    $before = [IO.File]::ReadAllBytes($path)
+    $plan = New-AniPlan $vars $before
+    Invoke-AniConfiguration $path $plan $before
+}
+Invoke-TestConfiguration
+$written = [IO.File]::ReadAllText($path,$latin)
+Assert-True ($written.Contains('Service2=OutboundANI,') -and $written.Contains('ApiKey=TestSecretOnly')) 'registration'
+Assert-True ($written.Contains('Untouched=ABC'+[char]233) -and $written.Contains('DefaultPipeline=[{"name":"DoNotCall","enabled":true,"essential":true}]')) 'encoding and pipeline'
+Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI,PredialCheckApi') 'service order'
+$script:restarts=@()
+Invoke-TestConfiguration
+Assert-True ($script:restarts.Count -eq 0 -and [IO.File]::ReadAllText($path,$latin) -ceq $written) 'idempotence'
+$vars['OutboundANI.ApiKey']='rotated'
+Invoke-TestConfiguration
+Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI') 'key rotation'
+$prior = [IO.File]::ReadAllText($path,$latin)
+$vars['OutboundANI.ApiKey']='bad'
+$script:healthy=$false
+Assert-Rejected { Invoke-TestConfiguration } 'validation failed'
+Assert-True ([IO.File]::ReadAllText($path,$latin) -ceq $prior) 'rollback'
+$script:healthy=$true
+Assert-Rejected { Get-TestPlan $fixture.Replace('Service1','Service3') } 'Gap'
+Assert-Rejected { Get-TestPlan $fixture.Replace('"DoNotCall"','"OutboundANI"') } 'would activate'
+Assert-Rejected { Get-TestPlan $fixture.Replace('http://localhost:8120','https://other.invalid') } 'OrchestratorUrl'
+$vars['OutboundANI.ServiceURL']='http://provider.invalid/path'
+Assert-Rejected { Get-TestPlan $fixture } 'HTTPS'
+$vars['OutboundANI.ServiceURL']='https://api.outboundiq.cloud/assignment/batch'
+Assert-Rejected { Get-TestPlan $fixture.Replace('DoNotCall','OutboundANI') } 'Conflicting'
+Assert-Rejected { Get-TestPlan $fixture.Replace('Sample','Other') } 'TenantName'
+Assert-Rejected { Get-TestPlan ($fixture + [Environment]::NewLine + '[System]') } 'Duplicate'
+$vars['OutboundANI.ApiKey']="test"+[char]10+"x=1"
+Assert-Rejected { Get-TestPlan $fixture } 'invalid tenant API'
+$padded = @{'OutboundANI.ApiKey'="  TEST.abc/1+=-   " + [char]13 + [char]10}
+Assert-True ((Get-AniProviderKey $padded) -ceq 'TEST.abc/1+=-') 'trim outside whitespace only'
+Assert-Rejected { Get-AniProviderKey @{} } 'supplied no'
+foreach ($prefix in 'Bearer ', 'ApiKey=', 'Subscription key: ', 'Ocp-Apim-Subscription-Key: ') {
+    Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'=$prefix+'dummy'} } 'label or authentication header'
+}
+Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'='dummy'+[char]0x200b} } 'non-ASCII'
+Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'='fake#value'} } 'quote, semicolon'
+Assert-Rejected { Get-AniProviderKey @{'OutboundANI.ApiKey'=('x'*1001)} } 'exceeds'
+$vars['OutboundANI.ApiKey']='rotated'
+$aliasPlan = Get-TestPlan $prior.Replace('Service2=OutboundANI,','Service2=CustomANI,')
+Assert-True (!$aliasPlan.Register -and $aliasPlan.Name -ceq 'CustomANI') 'reuse service name'
+$blank = $fixture.Replace('http://localhost:8120/predial/decide','')
+Assert-Rejected { Get-TestPlan $blank } 'OrchestratorUrl'
+Assert-Rejected { Get-TestPlan $fixture.Replace('true','false') } 'enabled DNC'
+$vars['Octopus.Deployment.Machines']='Machines-7,Machines-8'
+Assert-Rejected { Test-Worker $vars } 'one tenant VM'
+$backup = Get-ChildItem -LiteralPath $dir -Filter '*.dpapi' | Select-Object -First 1
+$plain = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($backup.FullName),$null,'CurrentUser')
+Assert-True ($plain.Length -gt 0) 'encrypted backup recovery'
+Write-Host "PASS $script:passed offline checks on PowerShell $($PSVersionTable.PSVersion)"

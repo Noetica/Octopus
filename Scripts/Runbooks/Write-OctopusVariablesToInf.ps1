@@ -30,6 +30,10 @@
     After writing, returns an object with the file's Path, the Encoding the script chose, and the
     PreambleLength (BOM bytes). A caller that reads the file back must decode it with these: running
     encoding detection again on the new bytes can choose differently (DEF-323).
+
+.PARAMETER PlanOnly
+    Return Original and Updated bytes without writing. Both can contain passwords.
+    Capture the result privately. Never log it or pass it to Octopus output variables.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -48,7 +52,10 @@ param(
     [string]$Encoding = 'Default',
 
     [Parameter(Mandatory = $false)]
-    [switch]$PassThru
+    [switch]$PassThru,
+
+    # For transactional callers only. The result holds secrets. Never emit it to a log.
+    [switch]$PlanOnly
 )
 
 function Write-InfFileSafely {
@@ -619,6 +626,9 @@ $outputBytes = New-Object byte[] ($bom.Length + $bodyBytes.Length)
 [System.Array]::Copy($bom, 0, $outputBytes, 0, $bom.Length)
 [System.Array]::Copy($bodyBytes, 0, $outputBytes, $bom.Length, $bodyBytes.Length)
 
+if ($PlanOnly) {
+    return [PSCustomObject]@{ Original = $fileBytes; Updated = $outputBytes }
+}
 $targetDescription = "$resolvedPath ($changes mappings)"
 if ($PSCmdlet.ShouldProcess($targetDescription, 'Update INF values')) {
     # Never write the live INF in place: a write that failed partway would truncate it.
