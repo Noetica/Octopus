@@ -58,6 +58,11 @@ function Invoke-AniTarget($Phase,$Vars,$Packages) {
         }
     }
     Confirm-DncAvailability $plan.Dnc
+    if ($plan.Register) {
+        foreach ($alias in $plan.ExistingNames) {
+            if ($alias -in 'DncAPI','DoNotCall' -and $alias -cne $plan.Dnc) { Confirm-DncAvailability $alias }
+        }
+    }
     if (!(Test-NetConnection api.outboundiq.cloud -Port 443 -InformationLevel Quiet)) {
         throw 'Check HTTPS egress to api.outboundiq.cloud.'
     }

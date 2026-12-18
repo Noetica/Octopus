@@ -171,29 +171,60 @@ function Test-StoredAniStep([string]$Additional, [string]$Name) {
     return $false
 }
 
-function Confirm-AniListRegistration([string]$Name) {
-    # Campaign Manager can omit unregistered services. Check every stored list,
-    # just as the checker does when it reloads after a registration.
+function Confirm-StoredAniPipelines([string]$Name) {
+    # Campaign Manager can hide unregistered services. New lists inherit the
+    # campaign's raw Additional XML, even when no list yet uses the step.
+    $sources = [ordered]@{
+        list = 'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL'
+        campaign = 'SELECT Additional FROM Phoenix_Campaign WHERE Type=0 AND Additional IS NOT NULL'
+    }
     $connection = $reader = $query = $null
+    $source = 'list and campaign'
     try {
         $connection = New-AniSqlConnection
         $connection.Open()
         $query = $connection.CreateCommand()
         $query.CommandTimeout = 30
-        $query.CommandText = 'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL'
-        $reader = $query.ExecuteReader()
         $enabled = $false
-        while ($reader.Read()) {
-            if (Test-StoredAniStep ($reader.GetString(0)) $Name) { $enabled = $true; break }
+        foreach ($source in $sources.Keys) {
+            $query.CommandText = $sources[$source]
+            $reader = $query.ExecuteReader()
+            while ($reader.Read()) {
+                if (Test-StoredAniStep ($reader.GetString(0)) $Name) { $enabled = $true; break }
+            }
+            if ($enabled) { break }
+            $reader.Dispose()
+            $reader = $null
         }
     } catch {
-        throw 'Cannot verify stored list pipelines. Review SQL access and the XML and JSON in Phoenix_OBCampaigns.Additional.'
+        throw "Cannot verify stored $source pipelines. Review SQL access and the Additional XML and pipeline JSON."
     } finally {
         if ($null -ne $reader) { $reader.Dispose() }
         if ($null -ne $query) { $query.Dispose() }
         if ($null -ne $connection) { $connection.Dispose() }
     }
-    if ($enabled) { throw 'Registration would activate a stored OB ANI list step. Review stored list pipelines first.' }
+    if ($enabled) { throw "Registration would activate a stored OB ANI $source step. Review stored pipelines first." }
+}
+
+function Confirm-CheckerRegistrations([string[]]$Expected) {
+    # The checker uses case-sensitive keys. Preserve every existing registration,
+    # including aliases and nonessential steps that disappear when unresolved.
+    try {
+        $live = Invoke-RestMethod "$checker/plugins/names" -TimeoutSec 5 -MaximumRedirection 0
+    } catch { throw 'Cannot read running PredialCheckApi registrations. Check /plugins/names.' }
+    $remaining = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $Expected) { [void]$remaining.Add($name) }
+    $mismatch = 'PredialCheckApi registrations differ from the INF. Reconcile pending changes before retrying.'
+    if ($live -isnot [array] -or $live.Count -ne $Expected.Count) { throw $mismatch }
+    foreach ($name in $live) {
+        if ($name -isnot [string] -or !$remaining.Remove($name)) { throw $mismatch }
+    }
+    if ($remaining.Count) { throw $mismatch }
+}
+
+function Confirm-AniRegistration($Plan) {
+    Confirm-StoredAniPipelines $Plan.Name
+    Confirm-CheckerRegistrations $Plan.ExistingNames
 }
 
 function New-AniPlan($Vars, [byte[]]$Bytes) {
@@ -267,7 +298,6 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
         throw 'Expected one registered, enabled DNC step in the default. Review DeployPredialCheck.'
     }
     $dnc = $dncs[0].name
-    if ($register) { Confirm-AniListRegistration $registered }
     $ani = $false
     $defaults = @{ServiceURL=$url; ApiKey=$key; RealTime='false'; E164='true'; TransientErrorCodes='408,429,500,502,503,504'}
     foreach ($k in $defaults.Keys) {
@@ -277,7 +307,12 @@ function New-AniPlan($Vars, [byte[]]$Bytes) {
             $ani = $true
         }
     }
-    [pscustomobject]@{ Values=$values; Register=$register; Name=$registered; Ani=$ani; Dnc=$dnc }
+    $plan = [pscustomobject]@{
+        Values=$values; Register=$register; Name=$registered; Ani=$ani; Dnc=$dnc
+        ExistingNames=$names
+    }
+    if ($register) { Confirm-AniRegistration $plan }
+    return $plan
 }
 
 function Get-AniUpdate($Plan,$Path,$Before) {
@@ -345,12 +380,19 @@ function Confirm-AniHealth($Plan,[switch]$DirectOnly) {
             $ping = Invoke-RestMethod "$aniPath/ping" -TimeoutSec 4 -MaximumRedirection 0
             if (!$ping.payload.version -or $ping.payload.name -ne $aniService) { throw 'Missing or unexpected API identity.' }
             if ($DirectOnly) { return }
-            $names = Invoke-RestMethod "$checker/plugins/names" -TimeoutSec 4 -MaximumRedirection 0
+            $required = @($Plan.Name,$Plan.Dnc)
+            if ($Plan.Register) {
+                Confirm-CheckerRegistrations ($Plan.ExistingNames + $Plan.Name)
+                $required = @($Plan.ExistingNames | Where-Object { $_ -in 'DncAPI','DoNotCall' }) + $Plan.Name
+            } else {
+                # A key rotation does not reload the checker or apply unrelated pending edits.
+                $names = Invoke-RestMethod "$checker/plugins/names" -TimeoutSec 4 -MaximumRedirection 0
+                if ($names -cnotcontains $Plan.Name -or $names -cnotcontains $Plan.Dnc) { throw 'Missing registration.' }
+            }
             $health = Invoke-RestMethod "$checker/health/services" -TimeoutSec 5 -MaximumRedirection 0
-            foreach ($n in @($Plan.Name,$Plan.Dnc)) {
-                if (!$n) { continue }
+            foreach ($n in $required) {
                 $ok = @($health.services | Where-Object { $_.name -ceq $n -and $_.available -is [bool] -and $_.available })
-                if ($names -cnotcontains $n -or $ok.Count -ne 1) { throw 'Missing or unhealthy registration.' }
+                if ($ok.Count -ne 1) { throw 'Missing or unhealthy registration.' }
             }
             return
         } catch {
@@ -372,7 +414,16 @@ function Invoke-AniConfiguration($Path,$Plan,[byte[]]$Before) {
         }
         if ($plan.Ani) { $touched += $aniService; Restart-ManagedApi $aniService }
         Confirm-AniHealth $plan -DirectOnly
-        if ($plan.Register) { $touched += $checkService; Restart-ManagedApi $checkService }
+        if ($plan.Register) {
+            # Provider startup can take time. Recheck the live set, stored pipelines
+            # and the exact INF bytes before making the checker reload anything.
+            Confirm-AniRegistration $plan
+            if (![Linq.Enumerable]::SequenceEqual([byte[]]$after,[IO.File]::ReadAllBytes($Path))) {
+                throw 'INF changed before checker restart.'
+            }
+            $touched += $checkService
+            Restart-ManagedApi $checkService
+        }
         Confirm-AniHealth $plan
 
     } catch {

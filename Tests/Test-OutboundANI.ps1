@@ -78,6 +78,12 @@ function Get-TestPlan($Text) { New-AniPlan $vars ($latin.GetBytes($Text)) }
 function Test-LegacyDncRows { return $script:legacyRows }
 $script:lists = [Data.DataTable]::new()
 [void]$script:lists.Columns.Add('Additional',[string])
+$script:campaigns = $script:lists.Clone()
+$script:liveNames = @('DoNotCall')
+function Invoke-RestMethod($Uri) {
+    if ($Uri -ne "$checker/plugins/names") { throw 'Unexpected URL' }
+    return ,$script:liveNames
+}
 function New-AniSqlConnection {
     if ($script:sqlUnavailable) { throw 'Fake SQL error' }
     $db = [pscustomobject]@{CommandText='';CommandTimeout=0}
@@ -85,10 +91,11 @@ function New-AniSqlConnection {
     $db | Add-Member ScriptMethod Dispose {}
     $db | Add-Member ScriptMethod CreateCommand { return $this }
     $db | Add-Member ScriptMethod ExecuteReader {
-        if ($this.CommandText -cne 'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL') {
-            throw 'Unexpected SQL'
+        switch -CaseSensitive ($this.CommandText) {
+            'SELECT Additional FROM Phoenix_OBCampaigns WHERE Additional IS NOT NULL' { return ,$script:lists.CreateDataReader() }
+            'SELECT Additional FROM Phoenix_Campaign WHERE Type=0 AND Additional IS NOT NULL' { return ,$script:campaigns.CreateDataReader() }
+            default { throw 'Unexpected SQL' }
         }
-        return ,$script:lists.CreateDataReader()
     }
     return $db
 }
@@ -121,6 +128,15 @@ Assert-True ((Get-TestPlan $fixture).Register) 'no enabled OB ANI reference'
 [void]$script:lists.Rows.Add($hidden)
 Assert-Rejected { Get-TestPlan $fixture } 'activate a stored OB ANI'
 $script:lists.Clear()
+$template = $hidden.Replace('CampaignAdditional','Additional').Replace('[{','[&#13;&#10;{')
+[void]$script:campaigns.Rows.Add($template.Replace('true','false'))
+Assert-True ((Get-TestPlan $fixture).Register) 'disabled campaign ANI is inert'
+[void]$script:campaigns.Rows.Add($template)
+Assert-Rejected { Get-TestPlan $fixture } 'activate a stored OB ANI campaign'
+$script:campaigns.Clear()
+[void]$script:campaigns.Rows.Add('<Additional><Attribute PredialPipeline="bad" /></Additional>')
+Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored campaign'
+$script:campaigns.Clear()
 foreach ($badRow in '<broken','<Additional><Attribute PredialPipeline="bad" /></Additional>') {
     [void]$script:lists.Rows.Add($badRow)
     Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored list'
@@ -129,8 +145,27 @@ foreach ($badRow in '<broken','<Additional><Attribute PredialPipeline="bad" /></
 $script:sqlUnavailable = $true
 Assert-Rejected { Get-TestPlan $fixture } 'Cannot verify stored list'
 $script:sqlUnavailable = $false
+$bothDnc = $fixture.Replace('DefaultPipeline=',"Service2=DncAPI,$dncUrl`r`nDefaultPipeline=")
+$script:liveNames = @('DncAPI','DoNotCall')
+[void]$script:lists.Rows.Add($hidden.Replace('Outbound\u0041NI','DncAPI'))
+Assert-Rejected { Get-TestPlan $fixture } 'registrations differ'
+Assert-True ((Get-TestPlan $bothDnc).Register) 'preserve both DNC aliases regardless of order'
+$script:lists.Clear()
+foreach ($other in 'Dncapi','DoNotCall','Replacement',123) {
+    $script:liveNames = @('DoNotCall',$other)
+    Assert-Rejected { Get-TestPlan $bothDnc } 'registrations differ'
+}
+$script:liveNames = @('DoNotCall')
+Assert-Rejected { Get-TestPlan $bothDnc } 'registrations differ'
+function Test-NamesUnavailable {
+    function Invoke-RestMethod { throw 'Offline' }
+    Assert-Rejected { Get-TestPlan $fixture } 'Cannot read running'
+}
+Test-NamesUnavailable
+$script:liveNames = @('DncAPI')
 $v5 = $fixture.Replace('DoNotCall','DncAPI').Replace(',"essential":true',',"extraParameter":""')
 $legacyPlan = Get-TestPlan $v5
+$script:liveNames = @('DoNotCall')
 Assert-True ($legacyPlan.Dnc -ceq 'DncAPI' -and !$legacyPlan.Values.ContainsKey("Predictive|OrchestratorUrl") -and !$legacyPlan.Values.ContainsKey('PredialCheck|DefaultPipeline')) 'v5 pipeline retained'
 Assert-Rejected { Get-TestPlan $v5.Replace('"enabled":true','"enabled":"true"') } 'JSON booleans'
 foreach ($invalid in '"essential":null','"extraParameter":123','"extraParameter":{}') {
@@ -187,7 +222,10 @@ function Test-TargetedRestart {
 }
 Test-TargetedRestart
 function Get-ManagedApi($Name) { @{Status='Running'} }
-function Restart-ManagedApi($Name) { $script:restarts += $Name }
+function Restart-ManagedApi($Name) {
+    $script:restarts += $Name
+    if ($Name -eq 'PredialCheckApi') { $script:liveNames = @('DoNotCall','OutboundANI') }
+}
 function Test-NetConnection { return $true }
 function Test-Install {
     param($Inputs,$Phase)
@@ -235,8 +273,12 @@ function Start-Sleep {}
 function Invoke-RestMethod($Uri) {
     switch -Regex ($Uri) {
         '/ping$' { return @{payload=@{version='1';name='OutboundANIAPI'}} }
-        '/names$' { return @('DoNotCall','OutboundANI') }
-        '/health/services$' { return @{services=@(@{name='OutboundANI';available=$script:healthy},@{name='DoNotCall';available=$true})} }
+        '/names$' { return ,$script:liveNames }
+        '/health/services$' {
+            $services = @(@{name='OutboundANI';available=$script:healthy},@{name='DoNotCall';available=$true})
+            if ($script:liveNames -ccontains 'DncAPI') { $services += @{name='DncAPI';available=$script:aliasHealthy} }
+            return @{services=$services}
+        }
         default { throw 'Unexpected URL' }
     }
 }
@@ -270,11 +312,31 @@ function Invoke-TestConfiguration {
     $plan = New-AniPlan $vars $before
     Invoke-AniConfiguration $path $plan $before
 }
+# Simulate drift after planning but before the checker restart.
+$script:liveNames = @('DoNotCall','DncAPI')
+Assert-Rejected { Invoke-AniConfiguration $path $previewPlan $priorBytes } 'registrations differ'
+Assert-True ($script:restarts -notcontains 'PredialCheckApi' -and [IO.File]::ReadAllText($path,$latin) -ceq $fixture) 'registration drift restores INF without checker restart'
+$script:liveNames = @('DoNotCall')
+[void]$script:campaigns.Rows.Add($template)
+Assert-Rejected { Invoke-AniConfiguration $path $previewPlan $priorBytes } 'activate a stored OB ANI campaign'
+Assert-True ($script:restarts -notcontains 'PredialCheckApi' -and [IO.File]::ReadAllText($path,$latin) -ceq $fixture) 'late campaign edit blocks checker restart'
+$script:campaigns.Clear()
+$script:restarts = @()
 Invoke-TestConfiguration
 $written = [IO.File]::ReadAllText($path,$latin)
 Assert-True ($written.Contains('Service2=OutboundANI,') -and $written.Contains('ApiKey=TestSecretOnly')) 'registration'
 Assert-True ($written.Contains('Untouched=ABC'+[char]233) -and $written.Contains('DefaultPipeline=[{"name":"DoNotCall","enabled":true,"essential":true}]')) 'encoding and pipeline'
 Assert-True (($script:restarts -join ',') -eq 'OutboundANIAPI,PredialCheckApi') 'service order'
+$script:liveNames = @('DoNotCall','OutboundANI')
+$bothPlan = $previewPlan.PSObject.Copy()
+$bothPlan.ExistingNames = @('DoNotCall','DncAPI')
+Assert-Rejected { Confirm-AniHealth $bothPlan } 'validation failed'
+$script:liveNames += 'DncAPI'
+$script:aliasHealthy = $false
+Assert-Rejected { Confirm-AniHealth $bothPlan } 'validation failed'
+$script:aliasHealthy = $true
+Confirm-AniHealth $bothPlan
+$script:liveNames = @('DoNotCall','OutboundANI')
 $script:restarts=@()
 [void]$script:lists.Rows.Add($hidden)
 Invoke-TestConfiguration
